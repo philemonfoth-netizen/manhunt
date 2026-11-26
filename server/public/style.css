@@ -118,8 +118,12 @@ input.code { font-family: var(--head); font-size: 2rem; letter-spacing: .3em; te
 /* Spielseite */
 .game-grid { display: grid; grid-template-columns: 1fr; }
 #map { height: 46vh; min-height: 300px; border-bottom: 3px solid var(--ink); background: #cfd8c4; }
+.zone-map { height: 300px; border: 3px solid var(--ink); background: #cfd8c4; }
 .mapwrap { position: relative; }
-.mapbtns { position: absolute; right: .6rem; top: .6rem; z-index: 500; display: grid; gap: .4rem; }
+.mapbtns { position: absolute; right: .6rem; top: .6rem; z-index: 500; display: grid; gap: .4rem; max-height: calc(46vh - 1rem); overflow-y: auto; }
+.maptools { display: grid; gap: .35rem; width: min(13rem, 55vw); padding: .5rem; border: 2px solid var(--ink); background: var(--panel); box-shadow: 2px 2px 0 rgba(20,32,26,.55); }
+.maptools select, .maptools input { min-width: 0; width: 100%; padding: .25rem; font: inherit; }
+.maptools .row { gap: .3rem; }
 .dock { padding: .75rem; }
 .tabs { display: flex; gap: .4rem; margin-bottom: .75rem; overflow-x: auto; }
 .tabs button {

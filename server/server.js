@@ -111,10 +111,11 @@ const DEFAULTS = {
   spectatorsEnabled: true,       // Zuschauer dürfen beitreten
   spectatorDelaySec: 120,        // Zuschauer sehen Positionen so viel später (damit sie nichts verraten)
   autoEndWhenAllCaught: true,    // Spiel endet, wenn alle Runner gefangen sind
-  zoneEnabled: false,            // Spielzone (Kreis) mit Warnung bei Verlassen
+  zoneEnabled: false,            // Spielzone mit Warnung beim Verlassen
   zoneLat: 0,
   zoneLng: 0,
   zoneRadiusM: 1000,
+  zonePolygon: [],
   abilitiesEnabled: true,        // Fähigkeiten
   questsEnabled: true,           // Quests
   questIntervalMin: 8,           // alle X Minuten bekommt jeder eine neue Quest
@@ -155,12 +156,13 @@ const clampNum = (v, lo, hi, def) => { const n = Number(v); return Number.isFini
 
 function sanitizeSettings(input, base = DEFAULTS) {
   const out = { ...DEFAULTS, ...base };
+  out.zonePolygon = sanitizeZonePolygon(base.zonePolygon);
   out.abilities = { ...defaultAbilities(), ...(base.abilities || {}) };
   out.quests = { ...defaultQuests(), ...(base.quests || {}) };
   out.customQuests = Array.isArray(base.customQuests) ? base.customQuests : [];
   if (!input || typeof input !== 'object') return out;
   for (const key of Object.keys(DEFAULTS)) {
-    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests') continue;
+    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon') continue;
     const v = input[key];
     if (ENUMS[key]) { if (ENUMS[key].includes(v)) out[key] = v; }
     else if (typeof DEFAULTS[key] === 'boolean') out[key] = toBool(v);
@@ -171,6 +173,7 @@ function sanitizeSettings(input, base = DEFAULTS) {
       out[key] = Math.min(hi, Math.max(lo, n));
     }
   }
+  if ('zonePolygon' in input) out.zonePolygon = sanitizeZonePolygon(input.zonePolygon);
   if (input.abilities && typeof input.abilities === 'object') {
     for (const [k, def] of Object.entries(ABILITIES)) {
       const v = input.abilities[k]; if (!v || typeof v !== 'object') continue;
@@ -223,6 +226,17 @@ function sanitizeSettings(input, base = DEFAULTS) {
   return out;
 }
 
+function sanitizeZonePolygon(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 100).flatMap((point) => {
+    if (!point || typeof point !== 'object') return [];
+    const lat = Number(point.lat), lng = Number(point.lng);
+    return Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lng) && Math.abs(lng) <= 180
+      ? [{ lat, lng }]
+      : [];
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Datenhaltung (JSON-Datei, atomar geschrieben)                        */
 /* ------------------------------------------------------------------ */
@@ -237,6 +251,7 @@ for (const g of Object.values(db.games)) {
   g.effects ||= []; g.pickups ||= []; g.photos ||= []; g.messages ||= []; g.locations ||= []; g.chat ||= [];
   g.cohosts ||= []; g.banned ||= [];
   for (const p of Object.values(g.players)) { migratePlayer(p); p.gameCode = g.code; }
+  g.drawings ||= [];
   indexLocations(g);
   // Dateigrößen für das Speicherkontingent nachtragen (ältere Spielstände)
   for (const ph of g.photos) if (ph.size === undefined) ph.size = fileSize(path.join(PHOTO_DIR, `${g.code}_${ph.id}.jpg`));
@@ -1032,7 +1047,35 @@ function nearestPoi(g, loc, maxM) {
 }
 function pointInZone(g, lat, lng) {
   const s = g.settings;
-  return !s.zoneEnabled || haversine(lat, lng, s.zoneLat, s.zoneLng) <= s.zoneRadiusM * 0.92;
+  if (!s.zoneEnabled) return true;
+  if (s.zonePolygon.length >= 3) {
+    let inside = false;
+    for (let i = 0, j = s.zonePolygon.length - 1; i < s.zonePolygon.length; j = i++) {
+      const a = s.zonePolygon[i], b = s.zonePolygon[j];
+      const cross = (lng - a.lng) * (b.lat - a.lat) - (lat - a.lat) * (b.lng - a.lng);
+      if (Math.abs(cross) < 1e-10
+        && lng >= Math.min(a.lng, b.lng) - 1e-10 && lng <= Math.max(a.lng, b.lng) + 1e-10
+        && lat >= Math.min(a.lat, b.lat) - 1e-10 && lat <= Math.max(a.lat, b.lat) + 1e-10) return true;
+      if ((a.lat > lat) !== (b.lat > lat) && lng < ((b.lng - a.lng) * (lat - a.lat)) / (b.lat - a.lat) + a.lng) inside = !inside;
+    }
+    return inside;
+  }
+  return haversine(lat, lng, s.zoneLat, s.zoneLng) <= s.zoneRadiusM * 0.92;
+}
+function zoneBoundaryDistanceM(g, lat, lng) {
+  const s = g.settings;
+  if (s.zonePolygon.length < 3) return Math.abs(haversine(lat, lng, s.zoneLat, s.zoneLng) - s.zoneRadiusM);
+  const scaleX = 111320 * Math.cos(lat * Math.PI / 180);
+  const point = (p) => [(p.lng - lng) * scaleX, (p.lat - lat) * 111320];
+  const points = s.zonePolygon.map(point);
+  let distance = Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const [ax, ay] = points[i], [bx, by] = points[(i + 1) % points.length];
+    const dx = bx - ax, dy = by - ay;
+    const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+    distance = Math.min(distance, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return distance;
 }
 function assignQuest(g, pl, now) {
   const recent = new Set(pl.quests.slice(-4).map((q) => q.key));
@@ -1127,8 +1170,7 @@ function checkQuests(g, pl, now) {
       case 'edge': {
         const s = g.settings;
         if (me && me.ts >= q.start) {
-          const d = haversine(me.lat, me.lng, s.zoneLat, s.zoneLng);
-          ok = d >= s.zoneRadiusM - def.meters && d <= s.zoneRadiusM + 15;
+          ok = zoneBoundaryDistanceM(g, me.lat, me.lng) <= def.meters;
         }
         break;
       }
@@ -1161,6 +1203,14 @@ function updateQuests(g, now) {
 /* ---------------- Pickups (Fähigkeiten zum Einsammeln) ---------------- */
 function gameCenter(g) {
   const s = g.settings;
+  if (s.zoneEnabled && s.zonePolygon.length >= 3) {
+    const center = {
+      lat: s.zonePolygon.reduce((sum, p) => sum + p.lat, 0) / s.zonePolygon.length,
+      lng: s.zonePolygon.reduce((sum, p) => sum + p.lng, 0) / s.zonePolygon.length,
+    };
+    const radius = Math.max(...s.zonePolygon.map((p) => haversine(center.lat, center.lng, p.lat, p.lng)));
+    return { ...center, r: Math.min(s.pickupSearchM, radius) };
+  }
   if (s.zoneEnabled) return { lat: s.zoneLat, lng: s.zoneLng, r: Math.min(s.pickupSearchM, s.zoneRadiusM) };
   const locs = Object.values(g.players).map((p) => p.lastLoc).filter(Boolean);
   if (!locs.length) return null;
@@ -1370,7 +1420,7 @@ function buildState(g, auth) {
           });
         }
       }
-      if (s.zoneEnabled && t.role === 'runner') outside = haversine(last.lat, last.lng, s.zoneLat, s.zoneLng) > s.zoneRadiusM;
+      if (s.zoneEnabled && t.role === 'runner') outside = !pointInZone(g, last.lat, last.lng);
     }
     const ph = vis ? photosBy[t.id] || [] : [];
     const out = {
@@ -1437,6 +1487,11 @@ function buildState(g, auth) {
     // Spielleitung: darf Fotos in die Galerie übernehmen (nur Admins)?
     canFeature: isAdmin ? !!auth.mgr?.superAdmin : undefined,
     settings: s,
+    ...((isAdmin || viewerRole === 'hunter') ? {
+      drawings: (g.drawings || []).map(({ id, type, lat, lng, sizeM, label, createdBy, createdAt }) => ({
+        id, type, lat, lng, sizeM, label, createdBy, createdAt,
+      })),
+    } : {}),
     self,
     players,
     photos: g.photos.filter((ph) => visibleIds.has(ph.pid)).map(({ id, pid, ts, quest, reactions }) => ({
@@ -2296,6 +2351,35 @@ async function handleGame(req, res, url, code, rest) {
 
   if (rest === 'state' && m === 'GET') return sendJSON(res, 200, buildState(g, auth));
   if (rest === 'events' && m === 'GET') return openSSE(req, res, g);
+  if (rest === 'drawings' && m === 'POST') {
+    if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen einzeichnen');
+    const b = await readJSON(req);
+    if (!['point', 'circle', 'square'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
+    const { lat, lng } = parseLoc(b);
+    if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
+      throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
+    }
+    g.drawings ||= [];
+    if (g.drawings.length >= 200) throw new HttpError(409, 'Es können höchstens 200 Kartenmarkierungen gespeichert werden');
+    const drawing = {
+      id: rid(4), type: b.type, lat, lng, sizeM: b.type === 'point' ? 0 : Math.round(Number(b.sizeM)),
+      label: String(b.label || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60),
+      createdBy: auth.admin ? 'Spielleitung' : auth.player.name, createdAt: Date.now(),
+    };
+    g.drawings.push(drawing);
+    save(); notify(g.code);
+    return sendJSON(res, 201, drawing);
+  }
+  const drawingDelete = rest.match(/^drawings\/([A-Za-z0-9]+)$/);
+  if (drawingDelete && m === 'DELETE') {
+    if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen entfernen');
+    g.drawings ||= [];
+    const index = g.drawings.findIndex((drawing) => drawing.id === drawingDelete[1]);
+    if (index < 0) throw new HttpError(404, 'Kartenmarkierung nicht gefunden');
+    g.drawings.splice(index, 1);
+    save(); notify(g.code);
+    return sendJSON(res, 200, { ok: true });
+  }
 
   const pl = auth.player;
   if (pl && !isPlaying(pl) && ['location', 'locations', 'photo', 'ability', 'pickup', 'caught'].includes(rest) && m === 'POST') {

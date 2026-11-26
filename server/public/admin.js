@@ -79,11 +79,12 @@
       { k: 'autoEndAfterMin', t: 'num', label: 'Spiel endet automatisch nach (Minuten)', hint: '0 = kein Zeitlimit. Bei Zeitablauf gewinnen die Runner.' },
     ] },
     { group: 'Spielzone', items: [
-      { k: 'zoneEnabled', t: 'bool', label: 'Spielzone als Kreis auf der Karte, Warnung beim Verlassen' },
+      { k: 'zoneEnabled', t: 'bool', label: 'Spielzone aktivieren, Warnung beim Verlassen' },
       { k: 'zoneLat', t: 'num', step: 'any', label: 'Mittelpunkt: Breitengrad' },
       { k: 'zoneLng', t: 'num', step: 'any', label: 'Mittelpunkt: Längengrad' },
-      { k: 'zoneRadiusM', t: 'num', label: 'Radius (Meter)' },
+      { k: 'zoneRadiusM', t: 'num', label: 'Kreisradius (Meter; falls kein Polygon eingezeichnet ist)' },
       { k: '_here', t: 'button', label: 'Meinen aktuellen Standort als Mittelpunkt übernehmen' },
+      { k: '_zoneMap', t: 'zoneMap' },
     ] },
     { group: 'Chat und Zuschauer', items: [
       { k: 'chatEnabled', t: 'bool', label: 'Team-Chat (jedes Team sieht nur seinen eigenen Chat)' },
@@ -221,6 +222,51 @@
               }, () => toast('Standort nicht verfügbar. Bitte Koordinaten von Hand eintragen.'), { enableHighAccuracy: true, timeout: 15000 });
             },
           }, f.label));
+        } else if (f.t === 'zoneMap') {
+          nested.zonePolygon = Array.isArray(values.zonePolygon) ? values.zonePolygon.map((p) => ({ lat: p.lat, lng: p.lng })) : [];
+          let zoneMap = null, zoneShape = null, zoneVertices = [];
+          const mapEl = h('div', { class: 'zone-map', role: 'application', 'aria-label': 'Spielbereich einzeichnen' });
+          const summary = h('p', { class: 'hint' });
+          const draw = () => {
+            summary.textContent = nested.zonePolygon.length >= 3
+              ? `${nested.zonePolygon.length} Eckpunkte. Das Polygon ersetzt den Kreis als Spielbereich.`
+              : `${nested.zonePolygon.length} Eckpunkte. Mindestens 3 Punkte für einen gezeichneten Spielbereich; sonst gilt der Kreis.`;
+            if (!zoneMap) return;
+            if (zoneShape) { zoneShape.remove(); zoneShape = null; }
+            for (const marker of zoneVertices) marker.remove();
+            zoneVertices = nested.zonePolygon.map((p) => L.circleMarker([p.lat, p.lng], { radius: 5, color: '#14201a', fillColor: '#f2bc0f', fillOpacity: 1 }).addTo(zoneMap));
+            if (nested.zonePolygon.length > 1) {
+              const points = nested.zonePolygon.map((p) => [p.lat, p.lng]);
+              zoneShape = nested.zonePolygon.length >= 3
+                ? L.polygon(points, { color: '#f2bc0f', weight: 4, fillOpacity: 0.12 }).addTo(zoneMap)
+                : L.polyline(points, { color: '#f2bc0f', weight: 4, dashArray: '6 6' }).addTo(zoneMap);
+            }
+          };
+          const initZoneMap = () => {
+            if (zoneMap) { zoneMap.invalidateSize(); return; }
+            const center = nested.zonePolygon[0] || {
+              lat: Number(values.zoneLat) || 51.16,
+              lng: Number(values.zoneLng) || 10.45,
+            };
+            zoneMap = L.map(mapEl).setView([center.lat, center.lng], nested.zonePolygon.length ? 14 : 6);
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' }).addTo(zoneMap);
+            zoneMap.on('click', (event) => {
+              if (nested.zonePolygon.length >= 100) { toast('Ein Spielbereich kann höchstens 100 Eckpunkte haben.'); return; }
+              nested.zonePolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng });
+              inputs.zoneEnabled.checked = true;
+              draw();
+            });
+            draw();
+            if (nested.zonePolygon.length >= 3) zoneMap.fitBounds(zoneShape.getBounds(), { padding: [12, 12] });
+          };
+          box.addEventListener('toggle', () => { if (box.open) requestAnimationFrame(initZoneMap); });
+          inner.append(h('div', { class: 'stack' },
+            h('b', {}, 'Spielbereich auf der Karte einzeichnen'),
+            h('p', { class: 'hint' }, 'Klicke mindestens drei Punkte auf der Karte. Die Punkte bilden ein Polygon; ohne Polygon wird der oben eingestellte Kreis verwendet.'),
+            mapEl, summary,
+            h('div', { class: 'row' },
+              h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.zonePolygon.pop(); draw(); } }, 'Letzten Punkt entfernen'),
+              h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.zonePolygon = []; draw(); } }, 'Polygon löschen'))));
         }
       }
       root.append(box);
@@ -228,6 +274,7 @@
     const read = () => {
       const out = {};
       for (const [k, i] of Object.entries(inputs)) out[k] = i.type === 'checkbox' ? i.checked : i.tagName === 'SELECT' ? i.value : Number(i.value);
+      if (nested.zonePolygon) out.zonePolygon = nested.zonePolygon.map((p) => ({ ...p }));
       if (nested.abilities) {
         out.abilities = {};
         for (const [k, x] of Object.entries(nested.abilities)) out.abilities[k] = { enabled: x.en.checked, start: Number(x.st.value), obtainable: x.ob.checked, cooldownSec: Number(x.cd.value), ...(x.du ? { durationSec: Number(x.du.value) } : {}) };
