@@ -248,6 +248,9 @@ object Api {
     fun callSignal(code: String, token: String, targetId: String, type: String, data: JSONObject) {
         json(post("/api/g/$code/call/signal", token, JSONObject().put("targetId", targetId).put("type", type).put("data", data)))
     }
+    fun callMute(code: String, token: String, muted: Boolean) {
+        json(post("/api/g/$code/call/mute", token, JSONObject().put("muted", muted)))
+    }
     fun callLeave(code: String, token: String) {
         json(post("/api/g/$code/call/leave", token, JSONObject()))
     }

@@ -28,7 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-data class CallParticipant(val id: String, val name: String, val avatar: Long?, val role: String)
+data class CallParticipant(val id: String, val name: String, val avatar: Long?, val role: String, val muted: Boolean = false)
 
 object HunterCallSessions {
     private var current: HunterCall? = null
@@ -45,6 +45,8 @@ object HunterCallSessions {
 class HunterCall(private val context: Context, private val code: String, private val token: String, private val admin: Boolean) {
     val participants = androidx.compose.runtime.mutableStateOf<List<CallParticipant>>(emptyList())
     val speaking = androidx.compose.runtime.mutableStateOf<Set<String>>(emptySet())
+    var muted by androidx.compose.runtime.mutableStateOf(false)
+        private set
     var joined by androidx.compose.runtime.mutableStateOf(false)
         private set
     var error by androidx.compose.runtime.mutableStateOf<String?>(null)
@@ -134,7 +136,11 @@ class HunterCall(private val context: Context, private val code: String, private
         val members = result.getJSONArray("participants")
         val current = List(members.length()) { i ->
             val item = members.getJSONObject(i)
-            CallParticipant(item.getString("id"), item.optString("name"), item.optLong("avatar").takeIf { item.has("avatar") && !item.isNull("avatar") }, item.optString("role"))
+            CallParticipant(
+                item.getString("id"), item.optString("name"),
+                item.optLong("avatar").takeIf { item.has("avatar") && !item.isNull("avatar") },
+                item.optString("role"), item.optBoolean("muted", false),
+            )
         }
         participants.value = current
         val currentIds = current.mapTo(mutableSetOf()) { it.id }
@@ -271,6 +277,32 @@ class HunterCall(private val context: Context, private val code: String, private
     fun matches(otherCode: String, otherToken: String, otherAdmin: Boolean) =
         code == otherCode && token == otherToken && admin == otherAdmin
 
+    suspend fun setMuted(value: Boolean) {
+        if (admin || !joined || muted == value) return
+        localAudio?.setEnabled(!value)
+        try {
+            withContext(Dispatchers.IO) { Api.callMute(code, token, value) }
+            muted = value
+            refreshParticipants()
+        } catch (e: Exception) {
+            localAudio?.setEnabled(!muted)
+            throw e
+        }
+    }
+
+    private suspend fun refreshParticipants() {
+        val result = withContext(Dispatchers.IO) { Api.callPoll(code, token) }
+        val members = result.getJSONArray("participants")
+        participants.value = List(members.length()) { i ->
+            val item = members.getJSONObject(i)
+            CallParticipant(
+                item.getString("id"), item.optString("name"),
+                item.optLong("avatar").takeIf { item.has("avatar") && !item.isNull("avatar") },
+                item.optString("role"), item.optBoolean("muted", false),
+            )
+        }
+    }
+
     suspend fun leave() {
         val wasJoined = joined
         joined = false
@@ -279,6 +311,7 @@ class HunterCall(private val context: Context, private val code: String, private
         runCatching { if (wasJoined) withContext(Dispatchers.IO) { Api.callLeave(code, token) } }
         participants.value = emptyList()
         speaking.value = emptySet()
+        muted = false
         localAudio?.dispose(); localAudio = null
         audioSource?.dispose(); audioSource = null
         factory?.dispose(); factory = null

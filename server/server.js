@@ -748,7 +748,7 @@ function chatGate(pl) {
 function pushChat(g, pl, msg, channel = 'team') {
   const ts = Date.now();
   const position = pl.lastLoc ? { lat: pl.lastLoc.lat, lng: pl.lastLoc.lng } : null;
-  g.chat.push({ id: rid(4), ts, pid: pl.id, name: pl.name, team: pl.role, channel, text: msg.text || '', voice: msg.voice || null, position });
+  g.chat.push({ id: rid(4), ts, pid: pl.id, name: pl.name, team: pl.role, senderRole: pl.role, channel, text: msg.text || '', voice: msg.voice || null, position });
   if (g.chat.length > 300) {
     for (const c of g.chat.splice(0, g.chat.length - 300)) if (c.voice) fs.unlink(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`), () => {});
   }
@@ -1439,7 +1439,7 @@ function buildState(g, auth) {
         const [la, ln] = conv(last);
         loc = {
           lat: la, lng: ln, acc: fuzzM > 0 ? Math.max(last.acc, fuzzM) : last.acc, ts: last.ts,
-          ...(t.role === 'runner' && pts.length > 1 ? { speedKmh: speedKmh(visiblePoint(pts[pts.length - 2]), visiblePoint(last)) } : {}),
+          ...((t.role === 'runner' || isAdmin) && pts.length > 1 ? { speedKmh: speedKmh(visiblePoint(pts[pts.length - 2]), visiblePoint(last)) } : {}),
         };
         if (s.showTrail || s.recordTrail || ended || tracked || overview) {
           const trailPoints = (tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300)).map(visiblePoint);
@@ -1503,9 +1503,9 @@ function buildState(g, auth) {
   }
   // Team-Chat: jeder sieht nur sein Team (Zuschauer unter sich), die Spielleitung alles
   const chatTeam = isAdmin ? null : viewerRole;
-  const chat = (s.chatEnabled || isAdmin ? g.chat : [])
-    .filter((c) => isAdmin || (c.channel === 'all' ? s.allChatEnabled : c.team === chatTeam))
-    .slice(ended ? -300 : -120).map(({ id, ts, pid, name, team, channel, text, voice, position }) => {
+  const chat = (s.chatEnabled || isAdmin ? g.chat : g.chat.filter((message) => message.senderRole === 'admin'))
+    .filter((c) => isAdmin || (c.channel === 'all' ? (s.allChatEnabled || c.senderRole === 'admin') : c.team === chatTeam))
+    .slice(ended ? -300 : -120).map(({ id, ts, pid, name, team, channel, text, voice, position, senderRole }) => {
       let visiblePosition = visibleIds.has(pid) && position && (!spectatorCut || ts <= spectatorCut) ? position : null;
       const sender = g.players[pid];
       if (visiblePosition && !ended && viewerRole === 'hunter' && team === 'runner' && sender?.role === 'runner') {
@@ -1517,11 +1517,24 @@ function buildState(g, auth) {
           visiblePosition = { lat, lng };
         }
       }
-      return { id, ts, pid, name, team, channel: channel || 'team', text, voice: voice || null, position: visiblePosition };
+      const sourceLabel = channel === 'all' ? 'Alle-Chat'
+        : team === 'runner' ? 'Runner-Chat'
+          : team === 'hunter' ? 'Hunter-Chat'
+            : 'Zuschauer-Chat';
+      return { id, ts, pid, name, team, channel: channel || 'team', senderRole: senderRole || team, sourceLabel, text, voice: voice || null, position: visiblePosition };
     });
   const privateMessages = (g.privateMessages || [])
     .filter((message) => isAdmin || message.playerId === viewer.id)
-    .slice(-200);
+    .slice(-200).map((message) => {
+      if (!isAdmin) return { ...message, position: null };
+      const player = g.players[message.playerId];
+      return {
+        ...message,
+        playerName: player?.name || message.playerName || 'Spieler',
+        playerRole: player?.role || message.playerRole || 'spectator',
+        position: message.position || null,
+      };
+    });
   const gallerySet = new Set(db.gallery.map((x) => x.photoId));
   return {
     now,
@@ -2432,9 +2445,12 @@ async function handleGame(req, res, url, code, rest) {
       sender = auth.player.name;
     }
     g.privateMessages ||= [];
+    const targetPlayer = g.players[playerId];
     g.privateMessages.push({
       id: rid(6), playerId, senderId: auth.admin ? null : playerId,
       sender, senderRole: auth.admin ? 'admin' : auth.player.role, text, ts: Date.now(),
+      playerName: targetPlayer.name, playerRole: targetPlayer.role,
+      position: targetPlayer.lastLoc ? { lat: targetPlayer.lastLoc.lat, lng: targetPlayer.lastLoc.lng } : null,
     });
     if (g.privateMessages.length > 2000) g.privateMessages.splice(0, g.privateMessages.length - 2000);
     save(); notify(g.code);
@@ -2455,13 +2471,14 @@ async function handleGame(req, res, url, code, rest) {
       avatar: (auth.player.accountId && db.accounts[auth.player.accountId]?.avatar) || null,
     };
     g.callParticipants[selfId] = {
-      id: selfId, name: self.name, avatar: self.avatar, role: auth.admin ? 'admin' : 'hunter', expiresAt: now + 15000,
+      id: selfId, name: self.name, avatar: self.avatar, role: auth.admin ? 'admin' : 'hunter',
+      muted: auth.admin ? true : !!g.callParticipants[selfId]?.muted, expiresAt: now + 15000,
     };
     const signals = g.callSignals.filter((signal) => signal.targetId === selfId);
     const signalIds = new Set(signals.map((signal) => signal.id));
     g.callSignals = g.callSignals.filter((signal) => !signalIds.has(signal.id));
     return sendJSON(res, 200, {
-      selfId, participants: Object.values(g.callParticipants).map(({ id, name, avatar, role }) => ({ id, name, avatar, role })),
+      selfId, participants: Object.values(g.callParticipants).map(({ id, name, avatar, role, muted }) => ({ id, name, avatar, role, muted: !!muted })),
       signals, iceServers: WEBRTC_ICE_SERVERS,
     });
   }
@@ -2470,6 +2487,18 @@ async function handleGame(req, res, url, code, rest) {
     if (g.callParticipants) delete g.callParticipants[selfId];
     if (g.callSignals) g.callSignals = g.callSignals.filter((signal) => signal.senderId !== selfId && signal.targetId !== selfId);
     return sendJSON(res, 200, { ok: true });
+  }
+  if (rest === 'call/mute' && m === 'POST') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Der Hunter-Gruppenanruf ist nicht verfügbar');
+    if (auth.admin || auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter können ihr Mikrofon im Anruf umschalten');
+    const selfId = auth.player.id;
+    if (!g.callParticipants?.[selfId]) throw new HttpError(409, 'Du bist nicht im Anruf');
+    const b = await readJSON(req);
+    if (typeof b.muted !== 'boolean') throw new HttpError(400, 'Ungültiger Mikrofonstatus');
+    g.callParticipants[selfId].muted = b.muted;
+    g.callParticipants[selfId].expiresAt = Date.now() + 15000;
+    notify(g.code);
+    return sendJSON(res, 200, { ok: true, muted: b.muted });
   }
   if (rest === 'call/signal' && m === 'POST') {
     if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Der Hunter-Gruppenanruf ist nicht verfügbar');
@@ -2628,11 +2657,28 @@ async function handleGame(req, res, url, code, rest) {
 
   // Team-Chat (Text)
   if (rest === 'chat' && m === 'POST') {
-    if (!pl) throw new HttpError(403, 'Nur für Spieler');
-    if (!g.settings.chatEnabled) throw new HttpError(409, 'Der Chat ist in diesem Spiel aus');
     const b = await readJSON(req);
     const text = cleanText(b.text, 300);
     if (!text) throw new HttpError(400, 'Nachricht fehlt');
+    if (auth.admin) {
+      const channel = String(b.channel || '');
+      if (!['runner', 'hunter', 'all'].includes(channel)) throw new HttpError(400, 'Bitte einen Chat für Runner, Hunter oder alle wählen');
+      const ts = Date.now(), all = channel === 'all';
+      g.chat.push({
+        id: rid(4), ts, pid: `admin:${auth.mgr.id}`, name: auth.mgr.name || 'Spielleitung',
+        team: all ? 'admin' : channel, channel: all ? 'all' : 'team',
+        senderRole: 'admin', text, voice: null, position: null,
+      });
+      if (g.chat.length > 300) {
+        for (const chatMessage of g.chat.splice(0, g.chat.length - 300)) {
+          if (chatMessage.voice) fs.unlink(path.join(VOICE_DIR, `${g.code}_${chatMessage.voice.id}.${chatMessage.voice.ext}`), () => {});
+        }
+      }
+      save(); notify(g.code);
+      return sendJSON(res, 201, { ok: true });
+    }
+    if (!pl) throw new HttpError(403, 'Nur für Spieler');
+    if (!g.settings.chatEnabled) throw new HttpError(409, 'Der Chat ist in diesem Spiel aus');
     const channel = chatChannel(g, pl, b.channel);
     chatGate(pl);
     pushChat(g, pl, { text }, channel);

@@ -344,7 +344,8 @@ private fun chatBubbleIcon(ctx: Context, message: ChatMsg): Drawable {
         textSize = 13 * density
     }
     val title = message.name
-    val body = (if (message.voice != null) "🎙️ Sprachnachricht" else message.text).take(180)
+    val content = if (message.voice != null) "🎙️ Sprachnachricht" else message.text
+    val body = "${message.sourceLabel.ifBlank { "Chat" }} · $content".take(180)
     val layout = StaticLayout.Builder.obtain(body, 0, body.length, bodyPaint, width - padding * 2)
         .setAlignment(Layout.Alignment.ALIGN_NORMAL)
         .setMaxLines(3)
@@ -418,16 +419,34 @@ private fun redraw(
 ) {
     // In der Wiederholung: nur die Route bis zum gewählten Zeitpunkt, Position = letzter Punkt davor
     val fix = if (replayT != null) null else fix0
-    val shown = if (replayT == null) st else st.copy(
-        players = st.players.map { p ->
+    val mapMessages = st.chat + if (st.self.role == "admin") st.privateMessages.map { message ->
+        ChatMsg(
+            id = message.id,
+            ts = message.ts,
+            pid = message.playerId,
+            name = message.sender,
+            team = message.playerRole,
+            text = message.text,
+            voice = null,
+            channel = "private",
+            position = message.position,
+            senderRole = message.senderRole,
+            sourceLabel = "Privat · ${message.playerName.ifBlank { "Spieler" }}",
+        )
+    } else emptyList()
+    val shownChat = mapMessages.filter { message ->
+        message.position != null && if (replayT != null) {
+            message.ts <= replayT && message.ts + CHAT_MAP_DURATION_MS > replayT
+        } else message.ts <= serverNow && message.ts + CHAT_MAP_DURATION_MS > serverNow
+    }
+    val shown = st.copy(
+        players = if (replayT == null) st.players else st.players.map { p ->
             val tr = p.trail.filter { it.ts <= replayT }
             p.copy(trail = tr, loc = tr.lastOrNull()?.let { Loc(it.lat, it.lng, 0.0, it.ts) })
         },
-        chat = st.chat.filter { message ->
-            message.position != null && message.ts <= replayT && message.ts + CHAT_MAP_DURATION_MS > replayT
-        },
-        pickups = emptyList(),
-        self = st.self.copy(quests = emptyList()),
+        chat = shownChat,
+        pickups = if (replayT != null) emptyList() else st.pickups,
+        self = if (replayT != null) st.self.copy(quests = emptyList()) else st.self,
     )
     redrawState(m, shown, fix, replayT ?: serverNow, avatars)
 }
@@ -516,7 +535,7 @@ private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, a
             if (p.outside) info += "außerhalb der Spielzone"
             info += "Stand: " + ago((if (isSelf && fix != null) System.currentTimeMillis() else serverNow) - l.ts)
             if (l.acc > 0) info += (if (fuzzed(p)) "ungenau, bis ±" else "Genauigkeit ±") + "${l.acc.roundToInt()} m"
-            val speedKmh = p.loc?.speedKmh?.takeIf { p.role == "runner" }
+            val speedKmh = p.loc?.speedKmh?.takeIf { p.role == "runner" || st.self.role == "admin" }
             if (speedKmh != null) info += "Geschwindigkeit: ca. ${"%.1f".format(java.util.Locale.GERMANY, speedKmh)} km/h"
             snippet = info.joinToString("\n")
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)

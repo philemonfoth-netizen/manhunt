@@ -452,31 +452,48 @@
     return h('div', {},
       h('strong', {}, p.name), ` (${roleName(p.role)})`, p.caught ? h('div', {}, 'gefangen') : null,
       h('div', {}, `Stand: ${ago(nowMs() - p.loc.ts)}`), p.loc.acc ? h('div', {}, `Genauigkeit ca. ${Math.round(p.loc.acc)} m`) : null,
-      p.role === 'runner' && p.loc.speedKmh != null ? h('div', {}, `Geschwindigkeit: ca. ${p.loc.speedKmh.toFixed(1)} km/h`) : null,
+      p.loc.speedKmh != null ? h('div', {}, `Letzte Geschwindigkeit: ca. ${p.loc.speedKmh.toFixed(1)} km/h`) : null,
       p.outside ? h('div', {}, 'außerhalb der Spielzone') : null);
   }
   function chatBubbleMarker(message, position = message.position) {
     const bubble = h('div', { class: `map-chat-bubble ${message.team || 'runner'}` },
       h('strong', {}, message.name),
+      h('small', { class: 'chat-source' }, message.sourceLabel || 'Chat'),
       h('span', {}, message.voice ? '🎙️ Sprachnachricht' : message.text));
     const icon = L.divIcon({ className: 'map-chat-icon', html: bubble, iconSize: [220, 112], iconAnchor: [110, 112] });
     return L.marker([position.lat, position.lng], { icon, keyboard: false, zIndexOffset: 1000 });
   }
   function updateChatBubbles() {
     if (!map || !S || replayActive) return;
-    const current = (S.chat || []).filter((message) =>
+    const current = mapChatMessages().filter((message) =>
       message.position && nowMs() >= message.ts && nowMs() < message.ts + CHAT_MAP_DURATION_MS);
     const wanted = new Set(current.map((message) => message.id));
     for (const [id, marker] of layers.chatBubbles) {
       if (!wanted.has(id)) { marker.remove(); layers.chatBubbles.delete(id); }
     }
     for (const message of current) {
-      const currentLoc = S.players.find((player) => player.id === message.pid)?.loc;
+      const currentLoc = S.players.find((player) => player.id === message.mapPid)?.loc;
       const position = currentLoc || message.position;
       const marker = layers.chatBubbles.get(message.id);
       if (marker) marker.setLatLng([position.lat, position.lng]);
       else layers.chatBubbles.set(message.id, chatBubbleMarker(message, position).addTo(map));
     }
+  }
+  function mapChatMessages() {
+    const messages = (S?.chat || []).map((message) => ({ ...message, mapPid: message.pid }));
+    if (me()?.role === 'admin') {
+      for (const message of S.privateMessages || []) {
+        messages.push({
+          ...message,
+          pid: message.playerId,
+          mapPid: message.playerId,
+          team: message.playerRole,
+          sourceLabel: `Privat · ${message.playerName || 'Spieler'}`,
+          voice: null,
+        });
+      }
+    }
+    return messages;
   }
   function updateMap() {
     const s = S.settings, seen = new Set();
@@ -491,7 +508,8 @@
       let mk = layers.markers.get(p.id);
       if (!mk) {
         mk = L.marker([p.loc.lat, p.loc.lng], { icon: pinIcon(cls, p.name, p.avatar, speed), keyboard: false }).addTo(map);
-        mk._pid = p.id; mk._key = key; mk.bindPopup(() => popupFor(mk._pid));
+        mk._pid = p.id; mk._key = key;
+        mk.bindTooltip(() => popupFor(mk._pid), { direction: 'top', sticky: true, opacity: 0.98, className: 'player-stats-tooltip' });
         layers.markers.set(p.id, mk);
       } else {
         mk.setLatLng([p.loc.lat, p.loc.lng]);
@@ -868,8 +886,8 @@
     catch (e) { toast(e.message); }
   }
   /* ---------------- Team-Chat mit Sprachnachrichten ---------------- */
-  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team', privateChatOpen = false, privatePlayerId = '';
-  let callJoined = false, callSelfId = '', callParticipants = [], callPeers = new Map(), callLocalStream = null;
+  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team', adminChatChannel = 'all', privateChatOpen = false, privatePlayerId = '';
+  let callJoined = false, callMuted = false, callSelfId = '', callParticipants = [], callPeers = new Map(), callLocalStream = null;
   let callPollBusy = false, callAudioContext = null, callSpeaking = new Set(), callIceServers = [{ urls: 'stun:stun.l.google.com:19302' }], callUiSignature = '', callPlaybackWarning = false, callPollWarning = '';
   function playCallAudio(audio) {
     audio.play().catch(() => {
@@ -880,19 +898,24 @@
   }
   function callCard() {
     if (!S.settings.hunterCallEnabled || S.game.status !== 'running' || !['hunter', 'admin'].includes(me().role)) return null;
-    const participants = callParticipants.map((participant) => h('div', {
-      class: `call-user${callSpeaking.has(participant.id) ? ' speaking' : ''}`,
+    const participants = callParticipants.filter((participant) => participant.role !== 'admin').map((participant) => h('div', {
+      class: `call-user${callSpeaking.has(participant.id) && !participant.muted ? ' speaking' : ''}${participant.muted ? ' muted' : ''}`,
       'data-call-id': participant.id,
     },
     participant.avatar ? h('img', { src: `/api/avatar/${encodeURIComponent(participant.name)}?v=${encodeURIComponent(participant.avatar)}`, alt: '' })
       : h('span', { class: 'call-initial' }, participant.name.trim().charAt(0).toUpperCase() || '?'),
-    h('span', {}, participant.name), h('small', {}, participant.role === 'admin' ? 'Spielleitung · hört zu' : 'Hunter')));
+    h('span', {}, participant.name), h('small', {}, participant.muted ? 'Mikrofon aus' : 'Hunter'),
+    participant.muted ? h('span', { class: 'call-mute-indicator', 'aria-label': 'Mikrofon stummgeschaltet' }, '🔇') : null));
     const controls = callJoined
-      ? h('button', { class: 'btn danger', onclick: leaveCall }, 'Anruf verlassen')
+      ? h('div', { class: 'row call-controls' },
+        me().role === 'hunter' ? h('button', {
+          class: `btn ${callMuted ? 'light' : 'gold'}`, onclick: toggleCallMute, 'aria-pressed': String(callMuted),
+        }, callMuted ? '🔇 Stummschaltung aufheben' : '🎙️ Mikrofon stummschalten') : null,
+        h('button', { class: 'btn danger', onclick: leaveCall }, 'Anruf verlassen'))
       : h('button', { class: 'btn', onclick: joinCall }, 'Anruf beitreten');
     return h('section', { id: 'hunter-call', class: 'card hunter-call' },
       h('h3', {}, '📞 Hunter-Gruppenanruf'),
-      h('p', { class: 'small muted' }, 'Hunter können sprechen. Die Spielleitung hört zu, ihr Mikrofon bleibt ausgeschaltet.'),
+      h('p', { class: 'small muted' }, 'Hunter können sprechen und sich stummschalten. Die Spielleitung hört nur zu und wird nicht in der Teilnehmerliste angezeigt.'),
       controls,
       participants.length ? h('div', { class: 'call-users' }, participants) : h('p', { class: 'small muted' }, callJoined ? 'Warte auf weitere Teilnehmer …' : 'Noch niemand im Anruf.'),
       ...[...callPeers.entries()].map(([id, peer]) => peer.audio ? h('audio', { autoplay: true, playsinline: true, 'data-call-audio': id }) : null));
@@ -900,7 +923,7 @@
   function updateCallCard() {
     const old = $('#hunter-call');
     const next = callCard();
-    const signature = next ? `${callJoined}|${callParticipants.map((participant) => `${participant.id}:${participant.name}:${participant.avatar || ''}`).join('|')}` : '';
+    const signature = next ? `${callJoined}|${callMuted}|${callParticipants.map((participant) => `${participant.id}:${participant.name}:${participant.avatar || ''}:${participant.muted ? 1 : 0}`).join('|')}` : '';
     if (old && !next) { old.remove(); callUiSignature = ''; }
     else if (next && (!old || signature !== callUiSignature)) {
       if (old) old.replaceWith(next);
@@ -914,6 +937,35 @@
         audio.srcObject = peer.audio;
         playCallAudio(audio);
       }
+    }
+    for (const participant of callParticipants) {
+      if (participant.role === 'admin') continue;
+      const tile = $(`[data-call-id="${CSS.escape(participant.id)}"]`);
+      if (!tile) continue;
+      tile.classList.toggle('muted', !!participant.muted);
+      tile.classList.toggle('speaking', callSpeaking.has(participant.id) && !participant.muted);
+      const status = tile.querySelector('small');
+      if (status) status.textContent = participant.muted ? 'Mikrofon aus' : 'Hunter';
+      let indicator = tile.querySelector('.call-mute-indicator');
+      if (participant.muted && !indicator) {
+        indicator = h('span', { class: 'call-mute-indicator', 'aria-label': 'Mikrofon stummgeschaltet' }, '🔇');
+        tile.append(indicator);
+      } else if (!participant.muted) indicator?.remove();
+    }
+  }
+  async function toggleCallMute() {
+    const next = !callMuted;
+    callLocalStream?.getAudioTracks().forEach((track) => { track.enabled = !next; });
+    callMuted = next;
+    updateCallCard();
+    try {
+      await api(`/api/g/${CODE}/call/mute`, { method: 'POST', token: TOKEN, body: { muted: next } });
+      pollCall();
+    } catch (error) {
+      callMuted = !next;
+      callLocalStream?.getAudioTracks().forEach((track) => { track.enabled = !callMuted; });
+      toast(`Mikrofonstatus konnte nicht aktualisiert werden: ${error.message}`);
+      updateCallCard();
     }
   }
   function signalCall(targetId, type, data) {
@@ -1042,6 +1094,7 @@
     for (const id of callPeers.keys()) closeCallPeer(id);
     callLocalStream?.getTracks().forEach((track) => track.stop());
     callLocalStream = null; callParticipants = []; callSpeaking.clear();
+    callMuted = false;
     callPlaybackWarning = false; callPollWarning = '';
     callAudioContext?.close(); callAudioContext = null;
     if (notifyServer && callSelfId) await api(`/api/g/${CODE}/call/leave`, { method: 'POST', token: TOKEN, body: {} }).catch((error) => toast(error.message));
@@ -1090,22 +1143,34 @@
     const allOn = S.settings.allChatEnabled && S.settings.chatEnabled;
     if (!allOn) chatChannel = 'team';
     const list = (S.chat || []).filter((c) => me().role === 'admin' || (c.channel || 'team') === chatChannel);
-    const sig = chatChannel + list.map((c) => c.id).join(',');
+    const sig = `${chatChannel}:${adminChatChannel}:` + list.map((c) => c.id).join(',');
     if (!force && sig === chatSig && el.childElementCount) return;
     chatSig = sig;
     const team = chatChannel === 'all' ? 'alle' : { runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer', admin: 'alle Teams' }[me().role] || '';
-    const items = list.map((c) => h('li', { class: c.pid === me().id ? 'mine' : '' },
-      h('div', { class: 'who' }, `${c.channel === 'all' && me().role === 'admin' ? '[Alle] ' : ''}${c.name}${me().role === 'admin' || chatChannel === 'all' ? ` (${{ runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer' }[c.team] || c.team})` : ''} · ${clock(c.ts)}`),
+    const items = list.map((c) => h('li', { class: c.pid === me().id || c.senderRole === 'admin' ? 'mine' : '' },
+      h('div', { class: 'who' }, `${c.sourceLabel ? `[${c.sourceLabel}] ` : c.channel === 'all' ? '[Alle] ' : ''}${c.name}${me().role === 'admin' || chatChannel === 'all' ? ` (${{ runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer', admin: 'Spielleitung' }[c.team] || c.team})` : ''} · ${clock(c.ts)}`),
       c.voice ? h('audio', { controls: true, preload: 'none', src: `/api/g/${CODE}/chat/voice/${c.voice.id}?t=${encodeURIComponent(TOKEN)}` }) : h('div', {}, c.text)));
-    const input = h('input', { type: 'text', maxlength: '300', placeholder: 'Nachricht ans Team …' });
+    const input = h('input', { type: 'text', maxlength: '300', placeholder: me().role === 'admin' ? 'Nachricht senden …' : 'Nachricht ans Team …' });
     const send = async () => {
       const t = input.value.trim(); if (!t) return;
-      try { await api(`/api/g/${CODE}/chat`, { method: 'POST', token: TOKEN, body: { text: t, channel: chatChannel } }); input.value = ''; refresh(); }
+      try { await api(`/api/g/${CODE}/chat`, { method: 'POST', token: TOKEN, body: { text: t, channel: me().role === 'admin' ? adminChatChannel : chatChannel } }); input.value = ''; refresh(); }
       catch (e) { toast(e.message); }
     };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
-    const canWrite = me().role !== 'admin' && S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator');
+    const canWrite = me().role === 'admin' || (S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator'));
     const switcher = h('div', { class: 'tabs chattabs' },
+      me().role === 'admin' ? h('label', { class: 'chat-target' }, 'Nachricht an',
+        (() => {
+          const select = h('select', {
+            onchange: (event) => { adminChatChannel = event.target.value; renderChat(true); },
+          }, [
+            h('option', { value: 'all' }, 'Alle'),
+            h('option', { value: 'runner' }, 'Runner'),
+            h('option', { value: 'hunter' }, 'Hunter'),
+          ]);
+          select.value = adminChatChannel;
+          return select;
+        })()) : null,
       ...(allOn && me().role !== 'admin' ? [['team', '👥 Team'], ['all', '🌍 Alle']].map(([v, l]) =>
         h('button', { 'aria-selected': String(chatChannel === v), onclick: () => { chatChannel = v; renderChat(true); } }, l)) : []),
       h('button', { onclick: () => { privateChatOpen = true; renderPrivateChat(); } }, '🔒 Privat zur Spielleitung'));
@@ -1139,10 +1204,10 @@
     rec.addEventListener('pointerleave', stopRec);
     el.replaceChildren(...[callCard(), card('',
       switcher,
-      h('h3', {}, chatChannel === 'all' ? '🌍 Chat für alle' : `💬 Team-Chat (${team})`),
-      items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, chatChannel === 'all' ? 'Noch keine Nachrichten. Hier lesen alle mit – auch das andere Team!' : 'Noch keine Nachrichten. Nur dein Team kann mitlesen.'),
+      h('h3', {}, me().role === 'admin' ? '💬 Alle Chats · Liveübersicht' : chatChannel === 'all' ? '🌍 Chat für alle' : `💬 Team-Chat (${team})`),
+      items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, me().role === 'admin' ? 'Noch keine Chatnachrichten.' : chatChannel === 'all' ? 'Noch keine Nachrichten. Hier lesen alle mit – auch das andere Team!' : 'Noch keine Nachrichten. Nur dein Team kann mitlesen.'),
       chatChannel === 'all' && me().role === 'spectator' ? h('p', { class: 'small muted' }, 'Als Zuschauer liest du hier nur mit.') : null,
-      canWrite ? h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden'), S.settings.voiceEnabled ? rec : null) : null)].filter(Boolean));
+      canWrite ? h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden'), me().role !== 'admin' && S.settings.voiceEnabled ? rec : null) : null)].filter(Boolean));
     updateCallCard();
   }
 
@@ -1185,11 +1250,11 @@
         const last = pts[pts.length - 1];
         replayLayers.push(L.circleMarker([last[0], last[1]], { radius: 7, color: '#14201a', weight: 2, fillColor: color, fillOpacity: 1 }).bindTooltip(p.name, { permanent: true, direction: 'top' }).addTo(map));
       }
-      for (const message of S.chat || []) {
+      for (const message of mapChatMessages()) {
         if (!message.position || message.ts > t || message.ts + CHAT_MAP_DURATION_MS <= t) continue;
         const replayPosition = S.players.flatMap((player) => {
           const point = (player.trail || []).filter((entry) => entry[2] <= t).at(-1);
-          return player.id === message.pid && point ? [{ lat: point[0], lng: point[1] }] : [];
+          return player.id === message.mapPid && point ? [{ lat: point[0], lng: point[1] }] : [];
         })[0] || message.position;
         replayLayers.push(chatBubbleMarker(message, replayPosition).addTo(map));
       }

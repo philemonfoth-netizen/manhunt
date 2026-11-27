@@ -134,6 +134,11 @@ input.code { font-family: var(--head); font-size: 2rem; letter-spacing: .3em; te
 .map-chat-bubble.runner { border-color: var(--runner); }
 .map-chat-bubble.hunter { border-color: var(--hunter); }
 .map-chat-bubble.spectator { border-color: #666; }
+.map-chat-bubble .chat-source { color: #4b5b50; font-size: 11px; font-weight: 800; }
+.chat-target { display: flex; align-items: center; gap: .4rem; margin: 0; font-size: .85rem; }
+.chat-target select { font-size: .9rem; }
+.player-stats-tooltip { z-index: 1200; }
+.player-stats-tooltip .leaflet-tooltip-content { margin: 8px 10px; white-space: normal; }
 .zone-map { height: 300px; border: 3px solid var(--ink); background: #cfd8c4; }
 .mapwrap { position: relative; }
 .mapbtns { position: absolute; right: .6rem; top: .6rem; z-index: 500; display: grid; gap: .4rem; max-height: none; overflow: visible; overscroll-behavior: contain; }
@@ -326,11 +331,16 @@ a.name { text-decoration: none; font-weight: 800; }
 .hunter-call { margin-bottom: 12px; }
 .hunter-call h3 { margin: 0 0 6px; }
 .call-users { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
-.call-user { display: flex; min-width: 76px; flex-direction: column; align-items: center; gap: 3px; font-size: .82rem; text-align: center; }
+.call-user { display: flex; min-width: 88px; flex-direction: column; align-items: center; gap: 3px; padding: 6px; border: 2px solid #87918a; border-radius: 10px; font-size: .82rem; text-align: center; }
 .call-user img, .call-initial {
-  display: grid; width: 52px; height: 52px; place-items: center; border: 3px solid transparent;
+  display: grid; width: 52px; height: 52px; place-items: center; border: 3px solid #87918a;
   border-radius: 50%; background: var(--surface-2, #e8ece9); object-fit: cover; font-size: 1.25rem; font-weight: 700;
 }
 .call-user.speaking img, .call-user.speaking .call-initial { border-color: #16a34a; box-shadow: 0 0 0 3px #16a34a33; }
+.call-user.muted img, .call-user.muted .call-initial { border-color: #c7301f; box-shadow: 0 0 0 3px #c7301f33; }
+.call-user.speaking { border-color: #16a34a; box-shadow: 0 0 0 2px #16a34a33; }
+.call-user.muted { border-color: #c7301f; background: #fff0ed; box-shadow: 0 0 0 2px #c7301f33; }
+.call-mute-indicator { font-size: .9rem; }
+.call-controls { margin-top: .5rem; }
 .call-user small { color: var(--muted, #65706a); }
 .hunter-call audio { display: none; }

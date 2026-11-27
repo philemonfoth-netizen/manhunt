@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -118,7 +119,8 @@ private class VoiceRecorder(private val ctx: Context) {
 
 @Composable
 fun ChatTab(st: GameState, tokenOverride: String? = null) {
-    var mode by rememberSaveable { mutableStateOf(if (st.settings.chatEnabled && st.self.role != "admin") "chat" else "news") }
+    val admin = st.self.role == "admin"
+    var mode by rememberSaveable { mutableStateOf(if (admin || st.settings.chatEnabled) "chat" else "news") }
     val ctx = LocalContext.current
     LaunchedEffect(mode) { if (mode == "chat" || mode == "all") Notif.clearChat(ctx) }
     Column(Modifier.fillMaxSize()) {
@@ -126,15 +128,15 @@ fun ChatTab(st: GameState, tokenOverride: String? = null) {
             HunterCallPanel(st, tokenOverride)
         }
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (st.settings.chatEnabled) FilterChip(selected = mode == "chat", onClick = { mode = "chat" }, label = { Text("💬 Team") })
+            if (st.settings.chatEnabled || admin) FilterChip(selected = mode == "chat", onClick = { mode = "chat" }, label = { Text(if (admin) "💬 Chats" else "💬 Team") })
             if (st.settings.chatEnabled && st.settings.allChatEnabled) FilterChip(selected = mode == "all", onClick = { mode = "all" }, label = { Text("🌍 Alle") })
             FilterChip(selected = mode == "private", onClick = { mode = "private" }, label = { Text("🔒 Privat") })
             FilterChip(selected = mode == "news", onClick = { mode = "news" }, label = { Text("📣 Meldungen") })
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                mode == "chat" && st.settings.chatEnabled -> TeamChat(st, "team")
-                mode == "all" && st.settings.chatEnabled && st.settings.allChatEnabled -> TeamChat(st, "all")
+                mode == "chat" && (st.settings.chatEnabled || admin) -> TeamChat(st, "team", tokenOverride)
+                mode == "all" && st.settings.chatEnabled && st.settings.allChatEnabled -> TeamChat(st, "all", tokenOverride)
                 mode == "private" -> PrivateChat(st, tokenOverride)
                 else -> MessagesList(st)
             }
@@ -160,7 +162,15 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("📞 Hunter-Gruppenanruf", Modifier.weight(1f), fontWeight = FontWeight.Bold)
                 if (call.joined) {
-                    TextButton(onClick = { scope.launch { call.leave() } }) { Text("Verlassen") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!admin) TextButton(onClick = {
+                            scope.launch {
+                                runCatching { call.setMuted(!call.muted) }
+                                    .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
+                            }
+                        }) { Text(if (call.muted) "🔇 Stumm · aufheben" else "🎙️ Stummschalten") }
+                        TextButton(onClick = { scope.launch { call.leave() } }) { Text("Verlassen") }
+                    }
                 } else {
                     Button(onClick = {
                         if (admin || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -170,19 +180,32 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
                 }
             }
             Text(
-                if (admin) "Du hörst zu. Dein Mikrofon wird nicht übertragen."
+                if (admin) "Du hörst zu. Du wirst den anderen nicht als Teilnehmer angezeigt."
                 else "Hunter sprechen miteinander. Du kannst den Anruf jederzeit verlassen und später wieder beitreten.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             call.error?.let { Text("Anruf: $it", color = MaterialTheme.colorScheme.error) }
-            if (call.participants.value.isNotEmpty()) {
+            val visibleParticipants = call.participants.value.filter { it.role != "admin" }
+            if (visibleParticipants.isNotEmpty()) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(call.participants.value, key = { it.id }) { participant ->
-                        val activeSpeaker = participant.id in call.speaking.value
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            CallAvatar(participant, activeSpeaker)
+                    items(visibleParticipants, key = { it.id }) { participant ->
+                        val activeSpeaker = participant.id in call.speaking.value && !participant.muted
+                        Column(
+                            Modifier.border(
+                                2.dp,
+                                when {
+                                    activeSpeaker -> Color(0xFF16A34A)
+                                    participant.muted -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.outlineVariant
+                                },
+                                RoundedCornerShape(10.dp),
+                            ).padding(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            CallAvatar(participant, activeSpeaker, participant.muted)
                             Text(participant.name, style = MaterialTheme.typography.labelSmall)
-                            Text(if (participant.role == "admin") "Spielleitung" else "Hunter", style = MaterialTheme.typography.labelSmall)
+                            Text(if (participant.muted) "🔇 Mikrofon aus" else "Hunter", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -192,7 +215,7 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
 }
 
 @Composable
-private fun CallAvatar(participant: CallParticipant, speaking: Boolean) {
+private fun CallAvatar(participant: CallParticipant, speaking: Boolean, muted: Boolean) {
     val bitmap by produceState<Bitmap?>(null, participant.name, participant.avatar) {
         value = if (participant.avatar == null) null else withContext(Dispatchers.IO) {
             runCatching {
@@ -203,8 +226,13 @@ private fun CallAvatar(participant: CallParticipant, speaking: Boolean) {
     }
     Box(
         Modifier.size(56.dp).clip(CircleShape)
-            .background(if (speaking) Color(0xFF16A34A) else MaterialTheme.colorScheme.surfaceVariant)
-            .padding(if (speaking) 3.dp else 0.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(
+                width = if (speaking || muted) 4.dp else 2.dp,
+                color = when { speaking -> Color(0xFF16A34A); muted -> MaterialTheme.colorScheme.error; else -> MaterialTheme.colorScheme.outlineVariant },
+                shape = CircleShape,
+            )
+            .padding(3.dp)
             .clip(CircleShape),
         contentAlignment = Alignment.Center,
     ) {
@@ -281,9 +309,11 @@ private fun PrivateChat(st: GameState, tokenOverride: String?) {
 }
 
 @Composable
-private fun TeamChat(st: GameState, channel: String) {
+private fun TeamChat(st: GameState, channel: String, tokenOverride: String?) {
     // Spielleitung sieht alle Kanäle; sonst nur den gewählten
-    val msgs = st.chat.filter { st.self.role == "admin" || it.channel == channel }
+    val admin = st.self.role == "admin"
+    var adminTarget by rememberSaveable(st.game.code) { mutableStateOf("all") }
+    val msgs = st.chat.filter { admin || it.channel == channel }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var text by rememberSaveable { mutableStateOf("") }
@@ -305,7 +335,12 @@ private fun TeamChat(st: GameState, channel: String) {
         val t = text.trim(); if (t.isEmpty()) return
         scope.launch {
             busy = true
-            try { GameRepository.sendChat(t, channel); text = "" } catch (e: ApiException) { Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show() } finally { busy = false }
+            try {
+                if (admin && tokenOverride != null) {
+                    withContext(Dispatchers.IO) { Api.sendChat(st.game.code, tokenOverride, t, adminTarget) }
+                } else GameRepository.sendChat(t, channel)
+                text = ""
+            } catch (e: ApiException) { Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show() } finally { busy = false }
         }
     }
     fun play(m: ChatMsg) {
@@ -327,18 +362,26 @@ private fun TeamChat(st: GameState, channel: String) {
     }
     val teamName = when (st.self.role) { "runner" -> "Runner"; "hunter" -> "Hunter"; "spectator" -> "Zuschauer"; else -> "alle Teams" }
     // Zuschauer lesen im Chat für alle nur mit (sonst könnten sie Positionen verraten)
-    val canWrite = st.self.role != "admin" && !(channel == "all" && st.self.role == "spectator")
+    val canWrite = admin || !(channel == "all" && st.self.role == "spectator")
 
     Column(Modifier.fillMaxSize().imePadding()) {
+        if (admin) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "Alle", "runner" to "Runner", "hunter" to "Hunter").forEach { (target, label) ->
+                    FilterChip(selected = adminTarget == target, onClick = { adminTarget = target }, label = { Text(label) })
+                }
+            }
+        }
         Text(
-            if (channel == "all") "🌍 Hier lesen ALLE mit – auch das andere Team!" + (if (st.self.role == "spectator") " Als Zuschauer liest du nur mit." else "")
+            if (admin) "Du siehst alle Nachrichten live. Neue Nachricht an: ${when (adminTarget) { "runner" -> "Runner"; "hunter" -> "Hunter"; else -> "alle" }}."
+            else if (channel == "all") "🌍 Hier lesen ALLE mit – auch das andere Team!" + (if (st.self.role == "spectator") " Als Zuschauer liest du nur mit." else "")
             else "Nur dein Team ($teamName) liest mit.",
             Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (msgs.isEmpty()) item { Text("Noch keine Nachrichten.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             items(msgs, key = { it.id }) { m ->
-                val mine = m.pid == st.self.id
+                val mine = m.pid == st.self.id || m.senderRole == "admin"
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -347,8 +390,8 @@ private fun TeamChat(st: GameState, channel: String) {
                     ) {
                         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                             Text(
-                                (if (st.self.role == "admin" && m.channel == "all") "[Alle] " else "") +
-                                    "${m.name}${if (st.self.role == "admin" || channel == "all") " (${roleName(m.team)})" else ""} · ${clock(m.ts)}",
+                                (if (admin) "[${m.sourceLabel.ifBlank { if (m.channel == "all") "Alle-Chat" else "${roleName(m.team)}-Chat" }}] " else "") +
+                                    "${m.name}${if (admin || channel == "all") " (${roleName(m.senderRole.ifBlank { m.team })})" else ""} · ${clock(m.ts)}",
                                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             val v = m.voice
@@ -371,7 +414,7 @@ private fun TeamChat(st: GameState, channel: String) {
                     )
                     Button(onClick = { send() }, enabled = !busy && text.isNotBlank()) { Text("Senden") }
                 }
-                if (st.settings.voiceEnabled) {
+                if (!admin && st.settings.voiceEnabled) {
                     // Walkie-Talkie: gedrückt halten zum Sprechen
                     Box(
                         Modifier.size(52.dp).clip(CircleShape).background(if (recording) Color(0xFFFF3B30) else Color(0xFFD64545))

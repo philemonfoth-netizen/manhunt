@@ -104,8 +104,13 @@ data class ChatMsg(
     /** team = nur das eigene Team, all = alle im Spiel */
     val channel: String = "team",
     val position: Loc? = null,
+    val senderRole: String = "",
+    val sourceLabel: String = "",
 )
-data class PrivateMsg(val id: String, val playerId: String, val sender: String, val senderRole: String, val text: String, val ts: Long)
+data class PrivateMsg(
+    val id: String, val playerId: String, val sender: String, val senderRole: String, val text: String, val ts: Long,
+    val playerName: String = "", val playerRole: String = "", val position: Loc? = null,
+)
 data class Pickup(
     val id: String, val lat: Double, val lng: Double, val name: String, val until: Long,
     /** Versorgungsabwurf: mehrere Fähigkeiten, erst ab activeAt einsammelbar */
@@ -575,12 +580,16 @@ fun parseState(j: JSONObject): GameState {
                 v?.let { VoiceRef(it.getString("id"), it.optInt("dur"), it.optString("type")) },
                 c.optString("channel", "team"),
                 position?.let { Loc(it.getDouble("lat"), it.getDouble("lng"), 0.0, c.getLong("ts")) },
+                c.optString("senderRole", c.optString("team")),
+                c.optString("sourceLabel"),
             )
         } ?: emptyList(),
         privateMessages = j.optJSONArray("privateMessages")?.objects()?.map { message ->
             PrivateMsg(
                 message.getString("id"), message.getString("playerId"), message.optString("sender"),
                 message.optString("senderRole"), message.optString("text"), message.getLong("ts"),
+                message.optString("playerName"), message.optString("playerRole"),
+                message.optJSONObject("position")?.let { Loc(it.getDouble("lat"), it.getDouble("lng"), 0.0, message.getLong("ts")) },
             )
         } ?: emptyList(),
         pickups = j.optJSONArray("pickups")?.objects()?.map {

@@ -99,20 +99,36 @@ ok(marks.drawings.length === 1 && marks.drawings[0].id === allMark.id, 'Zuschaue
 marks = await api(`/api/g/${C}/state`, { token: T });
 ok(marks.drawings.length === 6, 'Spielleitung sieht Markierungen aller Sichtbarkeiten');
 await api(`/api/admin/games/${C}/start`, { token: T, body: {} });
+await api(`/api/g/${C}/location`, { token: R.token, body: { lat: 52.501, lng: 13.401, acc: 6 } });
+await api(`/api/g/${C}/location`, { token: H.token, body: { lat: 52.502, lng: 13.402, acc: 6 } });
 let privateMsg = await api(`/api/g/${C}/private-chat`, { token: R.token, body: { text: 'Bitte Rückruf' } });
 ok(privateMsg.http === 201, 'Spieler kann privat an die Spielleitung schreiben');
 let privateState = await api(`/api/g/${C}/state`, { token: T });
-ok(privateState.privateMessages.some((message) => message.playerId === R.id && message.text === 'Bitte Rückruf'), 'Spielleitung sieht private Spielernachricht');
+ok(privateState.privateMessages.some((message) => message.playerId === R.id && message.text === 'Bitte Rückruf'
+  && message.position?.lat === 52.501 && message.playerName === 'Rita'), 'Spielleitung sieht private Spielernachricht samt Kartenposition und Absenderzuordnung');
 privateState = await api(`/api/g/${C}/state`, { token: R2.token });
-ok(!privateState.privateMessages.some((message) => message.playerId === R.id), 'Andere Spieler sehen private Nachrichten nicht');
+ok(!privateState.privateMessages.some((message) => message.playerId === R.id || message.position), 'Andere Spieler sehen weder private Nachrichten noch deren Kartenpositionen');
 ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Ich melde mich' } })).http === 201, 'Spielleitung kann privat auf einen Spieler antworten');
 ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Unbefugt', senderRole: 'hunter' } })).http === 201
   && (await api(`/api/g/${C}/state`, { token: T })).privateMessages.some((message) => message.text === 'Unbefugt' && message.senderRole === 'admin'), 'Server ignoriert vom Client vorgetäuschte Rollen und nutzt Admin-Absender');
+ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Runner-Ansage', channel: 'runner' } })).http === 201, 'Spielleitung kann in den Runner-Chat schreiben');
+ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Hunter-Ansage', channel: 'hunter' } })).http === 201, 'Spielleitung kann in den Hunter-Chat schreiben');
+ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Ansage an alle', channel: 'all' } })).http === 201, 'Spielleitung kann in den Chat für alle schreiben');
+const adminChatState = await api(`/api/g/${C}/state`, { token: T });
+ok(['Runner-Chat', 'Hunter-Chat', 'Alle-Chat'].every((source) => adminChatState.chat.some((message) => message.sourceLabel === source))
+  && adminChatState.chat.filter((message) => message.senderRole === 'admin').length === 3, 'Spielleitung liest alle Teamkanäle live mit eindeutiger Chat-Herkunft');
+ok((await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Hunter-Ansage')
+  && !(await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Runner-Ansage'), 'Admin-Teamnachrichten erreichen nur den ausgewählten Teamchat');
+ok((await api(`/api/g/${C}/state`, { token: R.token })).chat.some((message) => message.text === 'Ansage an alle')
+  && (await api(`/api/g/${C}/state`, { token: R2.token })).chat.some((message) => message.text === 'Ansage an alle'), 'Admin-Nachricht an alle erreicht Spieler auch bei deaktiviertem Alle-Chat');
 const callAdmin = await api(`/api/g/${C}/call`, { token: T });
 const callHunter = await api(`/api/g/${C}/call`, { token: H.token });
 ok(callAdmin.http === 200 && callAdmin.iceServers.some((server) => server.urls), 'Spielleitung kann dem Hunter-Anruf als Zuhörer mit ICE-Konfiguration beitreten');
 ok(callHunter.participants.some((member) => member.role === 'hunter') && callHunter.participants.some((member) => member.role === 'admin'), 'Hunter-Anruf zeigt Hunter und zuhörende Spielleitung');
 ok((await api(`/api/g/${C}/call`, { token: R.token })).http === 403, 'Runner dürfen dem Hunter-Anruf nicht beitreten');
+ok((await api(`/api/g/${C}/call/mute`, { method: 'POST', token: T, body: { muted: true } })).http === 403, 'Spielleitung kann das Hunter-Mikrofon nicht schalten');
+ok((await api(`/api/g/${C}/call/mute`, { method: 'POST', token: H.token, body: { muted: true } })).muted === true, 'Hunter kann sich im Anruf stummschalten');
+ok((await api(`/api/g/${C}/call`, { token: T })).participants.some((member) => member.id === H.id && member.muted === true), 'Stummschaltung wird für alle Call-Teilnehmer aktualisiert');
 ok((await api(`/api/g/${C}/call/signal`, { method: 'POST', token: H.token, body: {
   targetId: callAdmin.selfId, type: 'offer', data: { type: 'offer', sdp: 'test' },
 } })).http === 201, 'Hunter können WebRTC-Angebote an Call-Teilnehmer senden');
@@ -124,6 +140,7 @@ await api(`/api/g/${C}/call/signal`, { method: 'POST', token: T, body: {
 const adminOffer = await api(`/api/g/${C}/call`, { token: H.token });
 ok(adminOffer.signals.some((signal) => signal.senderId === callAdmin.selfId && /a=recvonly/.test(signal.data.sdp) && !/a=sendrecv/.test(signal.data.sdp)), 'Spielleitung kann technisch nur empfangen, nicht sprechen');
 await api(`/api/g/${C}/call/leave`, { method: 'POST', token: H.token });
+ok((await api(`/api/g/${C}/call/mute`, { method: 'POST', token: H.token, body: { muted: false } })).http === 409, 'Nicht verbundene Hunter können keinen Call-Mute setzen');
 ok(!(await api(`/api/g/${C}/call`, { token: T })).participants.some((member) => member.id === callHunter.selfId), 'Teilnehmer kann den Anruf verlassen');
 await api(`/api/g/${C}/call/leave`, { method: 'POST', token: T });
 const zoneUpdate = await api(`/api/g/${C}/zone`, { method: 'PATCH', token: T, body: {
@@ -153,6 +170,11 @@ ok(st.players.find((p) => p.name === 'Rita').trail.length === 3, 'Route enthält
 const speedState = await api(`/api/g/${C}/state`, { token: H.token });
 const speedRunner = speedState.players.find((p) => p.name === 'Rita');
 ok(speedRunner.loc.speedKmh > 0 && speedRunner.trail[2][3] > 0, 'Runner-Geschwindigkeit wird für Position und Wegpunkte berechnet');
+await api(`/api/g/${C}/locations`, { token: H.token, body: { points: [
+  { lat: 52.5021, lng: 13.402, acc: 5, ts: now + 1000 }, { lat: 52.5022, lng: 13.402, acc: 5, ts: now + 2000 },
+] } });
+const adminSpeedState = await api(`/api/g/${C}/state`, { token: T });
+ok(adminSpeedState.players.find((p) => p.name === 'Hans').loc.speedKmh > 0, 'Spielleitung erhält auch die aktuelle Geschwindigkeit der Hunter für den Hover-Tooltip');
 
 console.log('Abklingzeit und Freeze-Immunität');
 r = await api(`/api/g/${C}/ability`, { token: R.token, body: { key: 'freeze' } });
