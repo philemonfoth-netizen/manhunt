@@ -140,8 +140,19 @@ input.code { font-family: var(--head); font-size: 2rem; letter-spacing: .3em; te
 .player-stats-tooltip { z-index: 1200; }
 .player-stats-tooltip .leaflet-tooltip-content { margin: 8px 10px; white-space: normal; }
 .zone-map { height: 300px; border: 3px solid var(--ink); background: #cfd8c4; }
+.settings-map-style { display: flex; align-items: center; gap: .6rem; width: fit-content; }
+.settings-map-style select { width: auto; }
+.mission-site-row input[type=text] { flex: 1 1 10rem; width: auto; min-width: 8rem; }
+.mission-site-row input[type=number] { width: 7rem; }
+.mission-site-row > span:not(.chip) { font: .78rem var(--mono); overflow-wrap: anywhere; }
 .mapwrap { position: relative; }
-.mapbtns { position: absolute; right: .6rem; top: .6rem; z-index: 500; display: grid; gap: .4rem; max-height: none; overflow: visible; overscroll-behavior: contain; }
+.mapbtns {
+  position: absolute; right: .6rem; top: .6rem; z-index: 500;
+  display: grid; gap: .4rem;
+  max-height: calc(max(46vh, 300px) - 1.2rem);
+  overflow-x: hidden; overflow-y: auto;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+}
 .maptools { display: grid; gap: .35rem; width: min(13rem, 55vw); padding: .5rem; border: 2px solid var(--ink); background: var(--panel); box-shadow: 2px 2px 0 rgba(20,32,26,.55); }
 .maptools select, .maptools input { min-width: 0; width: 100%; padding: .25rem; font: inherit; }
 .maptools .row { gap: .3rem; }
@@ -229,7 +240,13 @@ details.card > summary { cursor: pointer; font-family: var(--head); font-weight:
   .game-grid { grid-template-columns: 1fr 420px; height: calc(100vh - 48px); }
   #map { height: 100%; border-bottom: 0; border-right: 3px solid var(--ink); }
   .mapwrap { height: 100%; }
+  .mapbtns { max-height: calc(100% - 1.2rem); }
   .dock { overflow-y: auto; }
+}
+@media (max-width: 520px) {
+  .mapbtns { right: .35rem; top: .35rem; gap: .3rem; max-height: calc(max(46vh, 300px) - .7rem); }
+  .maptools { width: min(13rem, calc(100vw - 2.5rem)); padding: .4rem; gap: .25rem; }
+  .maptools .btn { min-height: 36px; }
 }
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }
 

@@ -150,20 +150,26 @@ await sleep(10100);
 await api(`/api/g/${jail.code}/location`, { token: JHELP.token, body: { lat: 52.485, lng: 13.4, acc: 5 } });
 ok(!(await api(`/api/g/${jail.code}/state`, { token: JR.token })).self.caught, 'Runner wird nach konstanter Aufenthaltszeit im Gefängnis befreit');
 const missionGame = await api('/api/admin/games', { token: T, body: { name: 'Mission-Test', settings: {
-  gameMode: 'mission', missions: [{ title: 'Geheime Aufgabe', description: 'Hole den Umschlag', alarmAfterMin: 0, enabled: true, locations: [
+  gameMode: 'mission', missions: [
+    { title: 'Geheime Aufgabe', description: 'Hole den Umschlag', alarmAfterMin: 0, enabled: true },
+    { title: 'Zweite Aufgabe', description: 'Finde die Karte', alarmAfterMin: 0, enabled: true },
+  ], missionLocations: [
     { name: 'Park', lat: 52.52, lng: 13.42, radiusM: 100 }, { name: 'Brücke', lat: 52.53, lng: 13.43, radiusM: 100 },
-  ] }],
+  ],
 } } });
 const MR = await api(`/api/g/${missionGame.code}/join`, { acc: A.Rolf.token, body: { role: 'runner' } });
 const MH = await api(`/api/g/${missionGame.code}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
 await api(`/api/admin/games/${missionGame.code}/start`, { token: T, body: {} });
 const runnerMission = await api(`/api/g/${missionGame.code}/state`, { token: MR.token });
 const hunterMission = await api(`/api/g/${missionGame.code}/state`, { token: MH.token });
-ok(runnerMission.gameplay.mission.title === 'Geheime Aufgabe' && runnerMission.gameplay.mission.location,
-  'Runner erhalten die ausgeloste Mission und den Missionsstandort');
+ok(['Geheime Aufgabe', 'Zweite Aufgabe'].includes(runnerMission.gameplay.mission.title)
+  && ['Park', 'Brücke'].includes(runnerMission.gameplay.mission.location.name),
+  'Mission und Standort werden unabhängig aus den gemeinsamen Listen ausgelost');
 ok(!hunterMission.gameplay.mission.title && !hunterMission.gameplay.mission.location
-  && hunterMission.gameplay.mission.possibleLocations.length === 2 && hunterMission.settings.missions.length === 0,
-  'Hunter sehen mögliche Missionsstandorte, aber weder Mission noch ausgelosten Standort');
+  && hunterMission.gameplay.mission.possibleLocations.length === 2
+  && hunterMission.gameplay.mission.possibleLocations.some((site) => site.name === runnerMission.gameplay.mission.location.name)
+  && hunterMission.settings.missions.length === 0,
+  'Hunter sehen alle gemeinsamen Missionsstandorte, aber weder Mission noch ausgelosten Standort');
 await api(`/api/g/${missionGame.code}/location`, { token: MR.token, body: {
   lat: runnerMission.gameplay.mission.location.lat, lng: runnerMission.gameplay.mission.location.lng, acc: 5,
 } });

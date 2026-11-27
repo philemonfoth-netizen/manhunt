@@ -122,6 +122,20 @@
     const inputs = {}; const nested = {};
     let placeVal = place ? { ...place } : null;
     const root = h('div', { class: 'stack' });
+    const tileSwitcher = (map) => {
+      let tileLayer;
+      const style = h('select', { 'aria-label': 'Kartenhintergrund' },
+        h('option', { value: 'standard' }, 'Normale Karte'),
+        h('option', { value: 'satellite' }, 'Satellitenkarte'));
+      const setStyle = () => {
+        if (tileLayer) map.removeLayer(tileLayer);
+        const config = MH.mapTileConfig(style.value);
+        tileLayer = L.tileLayer(config.url, config.options).addTo(map);
+      };
+      style.addEventListener('change', setStyle);
+      setStyle();
+      return h('label', { class: 'settings-map-style' }, 'Kartenansicht', style);
+    };
     for (const g of FIELDS) {
       const box = h('details', { class: 'fields card' }, h('summary', {}, g.group));
       const inner = h('div', { class: 'fields', style: 'margin-top:.8rem' });
@@ -265,9 +279,7 @@
               lng: Number(values.zoneLng) || 10.45,
             };
             zoneMap = L.map(mapEl).setView([center.lat, center.lng], nested.zonePolygon.length ? 14 : 6);
-            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-              maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende',
-            }).addTo(zoneMap);
+            mapEl.before(tileSwitcher(zoneMap));
             zoneMap.on('click', (event) => {
               if (nested.zonePolygon.length >= 100) { toast('Ein Spielbereich kann höchstens 100 Eckpunkte haben.'); return; }
               nested.zonePolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng });
@@ -307,7 +319,7 @@
             if (prisonMap) { prisonMap.invalidateSize(); return; }
             const center = nested.prisonPolygon[0] || { lat: Number(values.zoneLat) || 51.16, lng: Number(values.zoneLng) || 10.45 };
             prisonMap = L.map(mapEl).setView([center.lat, center.lng], nested.prisonPolygon.length ? 15 : 6);
-            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' }).addTo(prisonMap);
+            mapEl.before(tileSwitcher(prisonMap));
             prisonMap.on('click', (event) => {
               if (nested.prisonPolygon.length >= 100) { toast('Der Gefängnisbereich kann höchstens 100 Eckpunkte haben.'); return; }
               nested.prisonPolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng }); draw();
@@ -326,40 +338,85 @@
         } else if (f.t === 'missions') {
           const list = h('div', { class: 'stack' });
           nested.missions = [];
+          nested.missionLocations = (Array.isArray(values.missionLocations) ? values.missionLocations : [])
+            .map((site) => ({ ...site }));
+          const sitesList = h('div', { class: 'stack' });
+          const sitesSummary = h('p', { class: 'hint' });
+          const siteMapEl = h('div', { class: 'zone-map', role: 'application', 'aria-label': 'Gemeinsame Missionsstandorte einzeichnen' });
+          let siteMap = null, siteLayers = [];
+          const renderMissionSites = () => {
+            sitesSummary.textContent = `${nested.missionLocations.length} gemeinsame Missionsstandorte. Diese stehen bei jeder Mission zur Auslosung bereit.`;
+            sitesList.replaceChildren();
+            for (const site of nested.missionLocations) {
+              const name = h('input', { type: 'text', maxlength: '80', value: site.name || '', placeholder: 'Standortname' });
+              const radius = h('input', { type: 'number', min: '15', max: '1000', value: site.radiusM || 75, title: 'Radius (m)' });
+              name.addEventListener('input', () => { site.name = name.value; drawMissionSites(); });
+              radius.addEventListener('input', () => { site.radiusM = Number(radius.value) || 75; drawMissionSites(); });
+              sitesList.append(h('div', { class: 'row mission-site-row' },
+                h('span', { class: 'chip gold' }, `${nested.missionLocations.indexOf(site) + 1}`),
+                name,
+                h('span', {}, `${site.lat.toFixed(5)}, ${site.lng.toFixed(5)}`),
+                radius,
+                h('button', { class: 'btn small light', type: 'button', onclick: () => {
+                  nested.missionLocations = nested.missionLocations.filter((item) => item !== site);
+                  renderMissionSites();
+                } }, 'Entfernen')));
+            }
+            drawMissionSites();
+          };
+          const drawMissionSites = () => {
+            if (!siteMap) return;
+            for (const layer of siteLayers) layer.remove();
+            siteLayers = [];
+            nested.missionLocations.forEach((site, index) => {
+              const marker = L.circleMarker([site.lat, site.lng], {
+                radius: 8, color: '#14201a', weight: 2, fillColor: '#f2bc0f', fillOpacity: 1,
+              }).bindTooltip(`${index + 1}. ${site.name || 'Missionsstandort'}`).addTo(siteMap);
+              const radius = L.circle([site.lat, site.lng], {
+                radius: site.radiusM || 75, color: '#6a55bc', weight: 2, dashArray: '5 5', fillOpacity: 0.06,
+              }).addTo(siteMap);
+              siteLayers.push(marker, radius);
+            });
+          };
+          const initMissionSitesMap = () => {
+            if (siteMap) { siteMap.invalidateSize(); drawMissionSites(); return; }
+            const first = nested.missionLocations[0];
+            const center = first || { lat: Number(values.zoneLat) || 51.16, lng: Number(values.zoneLng) || 10.45 };
+            siteMap = L.map(siteMapEl).setView([center.lat, center.lng], first ? 13 : 6);
+            siteMapEl.before(tileSwitcher(siteMap));
+            siteMap.on('click', (event) => {
+              if (nested.missionLocations.length >= 100) { toast('Es können höchstens 100 gemeinsame Missionsstandorte angelegt werden.'); return; }
+              nested.missionLocations.push({
+                name: `Standort ${nested.missionLocations.length + 1}`,
+                lat: event.latlng.lat, lng: event.latlng.lng, radiusM: 75,
+              });
+              renderMissionSites();
+            });
+            renderMissionSites();
+            if (nested.missionLocations.length > 1) {
+              siteMap.fitBounds(L.latLngBounds(nested.missionLocations.map((site) => [site.lat, site.lng])), { padding: [12, 12] });
+            }
+          };
+          box.addEventListener('toggle', () => { if (box.open) requestAnimationFrame(initMissionSitesMap); });
           const addMission = (mission = {}) => {
-            const row = { id: mission.id, locations: [] };
+            const row = { id: mission.id };
             row.enabled = h('input', { type: 'checkbox', checked: mission.enabled !== false });
             row.title = h('input', { type: 'text', maxlength: '80', value: mission.title || '', placeholder: 'Missionsname' });
             row.description = h('textarea', { maxlength: '500', rows: '2', placeholder: 'Aufgabe für die Runner' }, mission.description || '');
             row.alarm = h('input', { type: 'number', min: '0', max: '1440', value: mission.alarmAfterMin ?? 0 });
-            const locations = h('div', { class: 'stack' });
-            const addLocation = (site = {}) => {
-              const place = {
-                id: site.id,
-                name: h('input', { type: 'text', maxlength: '80', value: site.name || '', placeholder: 'Standortname' }),
-                lat: h('input', { type: 'number', step: 'any', value: site.lat ?? '', placeholder: 'Breitengrad' }),
-                lng: h('input', { type: 'number', step: 'any', value: site.lng ?? '', placeholder: 'Längengrad' }),
-                radius: h('input', { type: 'number', min: '15', max: '1000', value: site.radiusM ?? 75, title: 'Radius (m)' }),
-              };
-              const card = h('div', { class: 'row' }, place.name, place.lat, place.lng, place.radius,
-                h('button', { class: 'btn small light', type: 'button', onclick: () => { card.remove(); row.locations = row.locations.filter((x) => x !== place); } }, 'Entfernen'),
-                h('button', { class: 'btn small light', type: 'button', onclick: () => navigator.geolocation.getCurrentPosition((p) => {
-                  place.lat.value = p.coords.latitude.toFixed(6); place.lng.value = p.coords.longitude.toFixed(6);
-                }, () => toast('Standort nicht verfügbar'), { enableHighAccuracy: true, timeout: 15000 }) }, '📍 Mein Standort'));
-              row.locations.push(place); locations.append(card);
-            };
-            for (const site of mission.locations || []) addLocation(site);
             const card = h('div', { class: 'card stack' },
               h('div', { class: 'row' }, row.enabled, row.title,
                 h('button', { class: 'btn small light', type: 'button', onclick: () => { card.remove(); nested.missions = nested.missions.filter((x) => x !== row); } }, 'Mission entfernen')),
               row.description,
               h('label', {}, 'Alarm, wenn Runner so lange am Missionspunkt bleiben (Minuten; 0 = aus)', row.alarm),
-              h('h5', {}, 'Mögliche Standorte'), locations,
-              h('button', { class: 'btn small light', type: 'button', onclick: () => addLocation() }, '➕ Standort hinzufügen'));
+              h('p', { class: 'hint' }, 'Verwendet alle oben eingetragenen gemeinsamen Missionsstandorte.'));
             nested.missions.push(row); list.append(card);
           };
           for (const mission of values.missions || []) addMission(mission);
-          inner.append(h('p', { class: 'hint' }, 'Beim Start werden eine aktive Mission und einer ihrer Standorte zufällig ausgewählt. Hunter sehen alle möglichen Standorte, aber weder die Mission noch den ausgewählten Standort.'),
+          inner.append(h('p', { class: 'hint' }, 'Beim Start werden eine aktive Mission und ein Standort aus der gemeinsamen Standortliste zufällig ausgewählt. Hunter sehen alle möglichen Standorte, aber weder die Mission noch den ausgelosten Standort.'),
+            h('h4', {}, 'Gemeinsame Missionsstandorte'),
+            h('p', { class: 'hint' }, 'Klicke auf die Karte, um einen Missionsstandort hinzuzufügen. Jeder Standort kann bei jeder Mission ausgelost werden.'),
+            siteMapEl, sitesSummary, sitesList,
             list, h('button', { class: 'btn small', type: 'button', onclick: () => addMission() }, '➕ Mission hinzufügen'));
         }
       }
@@ -370,12 +427,10 @@
       for (const [k, i] of Object.entries(inputs)) out[k] = i.type === 'checkbox' ? i.checked : i.tagName === 'SELECT' ? i.value : Number(i.value);
       if (nested.zonePolygon) out.zonePolygon = nested.zonePolygon.map((p) => ({ ...p }));
       if (nested.prisonPolygon) out.prisonPolygon = nested.prisonPolygon.map((p) => ({ ...p }));
+      if (nested.missionLocations) out.missionLocations = nested.missionLocations.map((site) => ({ ...site }));
       if (nested.missions) out.missions = nested.missions.filter((mission) => mission.title.value.trim()).map((mission) => ({
         id: mission.id, enabled: mission.enabled.checked, title: mission.title.value, description: mission.description.value,
         alarmAfterMin: Number(mission.alarm.value),
-        locations: mission.locations.filter((site) => site.name.value.trim() && site.lat.value !== '' && site.lng.value !== '').map((site) => ({
-          id: site.id, name: site.name.value, lat: Number(site.lat.value), lng: Number(site.lng.value), radiusM: Number(site.radius.value),
-        })),
       }));
       if (nested.abilities) {
         out.abilities = {};

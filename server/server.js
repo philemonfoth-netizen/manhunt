@@ -111,6 +111,7 @@ const DEFAULTS = {
   prisonRescueLiveEnabled: false,
   prisonRescueLiveDelaySec: 60,
   missions: [],
+  missionLocations: [],
   freezeImmunitySec: 120,        // nach einem Freeze sind Hunter so lange immun gegen den nächsten
   chatEnabled: true,             // Team-Chat
   allChatEnabled: true,          // zusätzlich ein Chat für alle (Runner, Hunter, Zuschauer lesen mit)
@@ -171,10 +172,11 @@ function sanitizeSettings(input, base = DEFAULTS) {
   out.quests = { ...defaultQuests(), ...(base.quests || {}) };
   out.customQuests = Array.isArray(base.customQuests) ? base.customQuests : [];
   out.missions = sanitizeMissions(base.missions);
+  out.missionLocations = sanitizeMissionLocations(base.missionLocations || (base.missions || []).flatMap((mission) => mission.locations || []));
   if (!Object.prototype.hasOwnProperty.call(base, 'gameMode')) out.gameMode = base.caughtBecomeHunter === false ? 'classic' : 'convert';
   if (!input || typeof input !== 'object') return out;
   for (const key of Object.keys(DEFAULTS)) {
-    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon' || key === 'prisonPolygon' || key === 'missions') continue;
+    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon' || key === 'prisonPolygon' || key === 'missions' || key === 'missionLocations') continue;
     const v = input[key];
     if (ENUMS[key]) { if (ENUMS[key].includes(v)) out[key] = v; }
     else if (typeof DEFAULTS[key] === 'boolean') out[key] = toBool(v);
@@ -188,6 +190,10 @@ function sanitizeSettings(input, base = DEFAULTS) {
   if ('zonePolygon' in input) out.zonePolygon = sanitizeZonePolygon(input.zonePolygon);
   if ('prisonPolygon' in input) out.prisonPolygon = sanitizeZonePolygon(input.prisonPolygon);
   if ('missions' in input) out.missions = sanitizeMissions(input.missions);
+  if ('missionLocations' in input) out.missionLocations = sanitizeMissionLocations(input.missionLocations);
+  else if (Array.isArray(input.missions) && input.missions.some((mission) => Array.isArray(mission.locations))) {
+    out.missionLocations = sanitizeMissionLocations(input.missions.flatMap((mission) => mission.locations || []));
+  }
   if ('gameMode' in input) out.gameMode = ENUMS.gameMode.includes(input.gameMode) ? input.gameMode : out.gameMode;
   else if ('caughtBecomeHunter' in input) out.gameMode = toBool(input.caughtBecomeHunter) ? 'convert' : 'classic';
   out.caughtBecomeHunter = out.gameMode === 'convert';
@@ -248,20 +254,28 @@ function sanitizeMissions(value) {
   return value.slice(0, 30).flatMap((mission) => {
     const title = String(mission?.title || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80);
     if (!title) return [];
-    const locations = (Array.isArray(mission.locations) ? mission.locations : []).slice(0, 20).flatMap((location) => {
-      const lat = Number(location?.lat), lng = Number(location?.lng);
-      if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) return [];
-      return [{
-        id: typeof location.id === 'string' && /^[a-z0-9]{4,12}$/.test(location.id) ? location.id : crypto.randomBytes(4).toString('hex'),
-        name: String(location.name || title).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80),
-        lat, lng, radiusM: Math.round(clampNum(location.radiusM, 15, 1000, 75)),
-      }];
-    });
     return [{
       id: typeof mission.id === 'string' && /^[a-z0-9]{4,12}$/.test(mission.id) ? mission.id : crypto.randomBytes(4).toString('hex'),
       enabled: mission.enabled !== false && mission.enabled !== 'false',
       title, description: String(mission.description || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 500),
-      alarmAfterMin: Math.round(clampNum(mission.alarmAfterMin, 0, 1440, 0)), locations,
+      alarmAfterMin: Math.round(clampNum(mission.alarmAfterMin, 0, 1440, 0)),
+    }];
+  });
+}
+
+function sanitizeMissionLocations(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  return value.slice(0, 100).flatMap((location) => {
+    const lat = Number(location?.lat), lng = Number(location?.lng);
+    if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) return [];
+    const key = `${lat.toFixed(6)},${lng.toFixed(6)}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{
+      id: typeof location.id === 'string' && /^[a-z0-9]{4,12}$/.test(location.id) ? location.id : crypto.randomBytes(4).toString('hex'),
+      name: String(location.name || 'Missionsstandort').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80) || 'Missionsstandort',
+      lat, lng, radiusM: Math.round(clampNum(location.radiusM, 15, 1000, 75)),
     }];
   });
 }
@@ -726,7 +740,8 @@ function grantRandomAbility(g, pl, why) {
 function startGame(g) {
   if (g.status !== 'lobby') throw new HttpError(409, 'Spiel wurde schon gestartet');
   if (g.settings.gameMode === 'prison' && g.settings.prisonPolygon.length < 3) throw new HttpError(409, 'Zeichne vor dem Start mindestens drei Eckpunkte für das Gefängnis ein.');
-  if (g.settings.gameMode === 'mission' && !g.settings.missions.some((mission) => mission.enabled && mission.locations.length)) {
+  if (g.settings.gameMode === 'mission' && (!g.settings.missions.some((mission) => mission.enabled)
+    || !g.settings.missionLocations.length)) {
     throw new HttpError(409, 'Lege vor dem Start mindestens eine aktive Mission mit Missionsstandort an.');
   }
   g.status = 'running'; g.startedAt = Date.now();
@@ -736,9 +751,9 @@ function startGame(g) {
   g.missionPresence = null;
   g.activeMission = null;
   if (s.gameMode === 'mission') {
-    const missions = s.missions.filter((mission) => mission.enabled && mission.locations.length);
+    const missions = s.missions.filter((mission) => mission.enabled);
     const mission = missions[Math.floor(Math.random() * missions.length)];
-    const location = mission.locations[Math.floor(Math.random() * mission.locations.length)];
+    const location = s.missionLocations[Math.floor(Math.random() * s.missionLocations.length)];
     g.activeMission = {
       missionId: mission.id, locationId: location.id, title: mission.title, description: mission.description,
       alarmAfterMin: mission.alarmAfterMin, startedAt: g.startedAt, alarmedAt: null, presence: null,
@@ -1689,8 +1704,7 @@ function buildState(g, auth) {
         location: activeMission.location, alarmAfterMin: activeMission.alarmAfterMin,
         alarmedAt: activeMission.alarmedAt, completedAt: activeMission.completedAt || null,
       }
-        : { possibleLocations: s.missions.filter((mission) => mission.enabled)
-          .flatMap((mission) => mission.locations.map(({ id, name, lat, lng, radiusM }) => ({ id, name, lat, lng, radiusM }))) },
+        : { possibleLocations: s.missionLocations.map(({ id, name, lat, lng, radiusM }) => ({ id, name, lat, lng, radiusM })) },
   };
   const visibleSettings = isAdmin ? s : { ...s, missions: [] };
   const gallerySet = new Set(db.gallery.map((x) => x.photoId));
@@ -2383,7 +2397,7 @@ async function handleAdmin(req, res, url) {
     if (playing && g.status !== 'lobby' && b.settings) throw new HttpError(403, `${PLAYING_ADMIN} Einstellungen nur in der Lobby.`);
     if (g.status === 'running' && b.settings) {
       const updated = sanitizeSettings(b.settings, g.settings);
-      const fixedDuringGame = ['gameMode', 'prisonPolygon', 'prisonRescueSeconds', 'prisonRescueLiveEnabled', 'prisonRescueLiveDelaySec', 'missions'];
+      const fixedDuringGame = ['gameMode', 'prisonPolygon', 'prisonRescueSeconds', 'prisonRescueLiveEnabled', 'prisonRescueLiveDelaySec', 'missions', 'missionLocations'];
       if (fixedDuringGame.some((key) => JSON.stringify(updated[key]) !== JSON.stringify(g.settings[key]))) {
         throw new HttpError(409, 'Spielmodus, Gefängnisbereich und Missionen können während einer laufenden Runde nicht geändert werden.');
       }
