@@ -24,6 +24,7 @@ body {
   color: var(--ink);
   font: 16px/1.45 var(--body);
   min-height: 100vh;
+  min-height: 100dvh;
   -webkit-text-size-adjust: 100%;
 }
 h1, h2, h3 { font-family: var(--head); font-weight: 900; line-height: 1.1; margin: 0 0 .5em; letter-spacing: -0.01em; }
@@ -247,6 +248,47 @@ details.card > summary { cursor: pointer; font-family: var(--head); font-weight:
   .mapbtns { right: .35rem; top: .35rem; gap: .3rem; max-height: calc(max(46vh, 300px) - .7rem); }
   .maptools { width: min(13rem, calc(100vw - 2.5rem)); padding: .4rem; gap: .25rem; }
   .maptools .btn { min-height: 36px; }
+}
+@media (max-width: 640px) {
+  .bar {
+    padding: calc(.45rem + env(safe-area-inset-top, 0px)) max(.7rem, env(safe-area-inset-right, 0px)) .45rem max(.7rem, env(safe-area-inset-left, 0px));
+    gap: .5rem;
+  }
+  .wrap {
+    width: auto; margin-inline: max(.5rem, env(safe-area-inset-left, 0px)) max(.5rem, env(safe-area-inset-right, 0px));
+    padding: .8rem 0 calc(2rem + env(safe-area-inset-bottom, 0px));
+  }
+  .hero { padding-top: 1.25rem; }
+  .card { padding: .8rem; box-shadow: 3px 3px 0 var(--ink); }
+  .btn { padding: .55rem .75rem; }
+  .btn.small { min-height: 40px; }
+  .game-grid { min-width: 0; }
+  #map { height: clamp(250px, 44svh, 390px); min-height: 250px; }
+  .mapbtns { max-height: calc(clamp(250px, 44svh, 390px) - .7rem); }
+  .dock { padding: .55rem max(.55rem, env(safe-area-inset-right, 0px)) calc(.7rem + env(safe-area-inset-bottom, 0px)) max(.55rem, env(safe-area-inset-left, 0px)); }
+  .tabs { gap: .35rem; margin: 0 -.1rem .65rem; padding: 0 .1rem .25rem; scrollbar-width: thin; }
+  .tabs button { flex: 0 0 auto; min-width: 64px; min-height: 44px; padding: .45rem .55rem; white-space: nowrap; }
+  .field-num { grid-template-columns: minmax(0, 1fr) minmax(5.5rem, 7rem); }
+  .field-num.wide { grid-template-columns: minmax(0, 1fr); }
+  .field-num.wide input { width: 100%; }
+  .mission-site-row { align-items: stretch; }
+  .mission-site-row .chip { align-self: center; }
+  .mission-site-row > span:not(.chip) { flex: 1 1 100%; }
+  .mission-site-row input[type=number] { width: 6rem; }
+  .chatbar { align-items: stretch; }
+  .chatbar .btn { flex: 0 0 auto; }
+  .call-users { gap: .6rem; }
+  .call-user { min-width: 76px; }
+}
+@media (max-width: 380px) {
+  body { font-size: 15px; }
+  .bar { gap: .35rem; }
+  .pill { font-size: .7rem; padding: .05rem .35rem; }
+  h1 { font-size: clamp(2.1rem, 11vw, 3rem); }
+  .maptools { width: min(11rem, calc(100vw - 2rem)); }
+  .tabs button { min-width: 58px; padding-inline: .4rem; font-size: .9rem; }
+  .choices { gap: .5rem; }
+  .choice span { padding: .6rem; }
 }
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }
 
