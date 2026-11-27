@@ -143,6 +143,11 @@ fun ActionsTab(st: GameState, serverNow: Long, shooter: PhotoShooter, showOnMap:
     if (!st.isPlayer()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             HostCard(st)
+            st.hunterAlerts.takeLast(5).reversed().forEach { alert ->
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Text("🚨 ${alert.text}", Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+            }
             Text("Als Zuschauer hast du keine Fähigkeiten und Quests – schau auf der Karte zu!", Modifier.padding(4.dp))
         }
         return
@@ -150,6 +155,61 @@ fun ActionsTab(st: GameState, serverNow: Long, shooter: PhotoShooter, showOnMap:
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // Eigene Runde: starten/beenden direkt aus dem Spiel (Spielleitung spielt mit)
         item { HostCard(st) }
+        if (st.hunterAlerts.isNotEmpty()) item {
+            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("🚨 Hunter-Alarm", fontWeight = FontWeight.Bold)
+                    st.hunterAlerts.takeLast(5).reversed().forEach { Text("${ago(serverNow - it.ts)} · ${it.text}") }
+                }
+            }
+        }
+        if (running && st.gameplay.mode == "prison" && st.self.role == "runner") {
+            val rescue = st.gameplay.rescue
+            if (rescue != null && rescue.hasPrisoners) item {
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(if (st.self.caught) "🔒 Du bist im Gefängnis" else if (rescue.active) "🛟 Befreiungsversuch läuft" else "🛟 Gefangene befreien", fontWeight = FontWeight.Bold)
+                        Text(if (st.self.caught) "Ein Runner muss im roten Gefängnisbereich bleiben, um dich zu befreien."
+                            else if (rescue.active && rescue.startedAt != null) "Bleib im Gefängnisbereich. Noch ${fmtDur((rescue.startedAt + rescue.durationSec * 1000L) - serverNow)}."
+                            else "Bleib ${rescue.durationSec} Sekunden im roten Gefängnisbereich auf der Karte.")
+                        if (!st.self.caught && rescue.canSeeLive) Text("Hunter sehen deinen Live-Standort nach ${rescue.liveDelaySec} Sekunden.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        if (running && st.gameplay.mode == "mission") {
+            val mission = st.gameplay.mission
+            if (st.self.role == "runner" && mission?.location != null) item {
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("🎯 Mission: ${mission.title}", fontWeight = FontWeight.Bold)
+                        Text(mission.description.orEmpty())
+                        Text("Ziel: ${mission.location.name}" + if (mission.alarmAfterMin > 0) " · Alarm nach ${mission.alarmAfterMin} Min. am Ziel" else "")
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    try { GameRepository.completeMission(); Toast.makeText(ctx, "Mission bestätigt!", Toast.LENGTH_LONG).show() }
+                                    catch (e: ApiException) { Toast.makeText(ctx, e.message ?: "Fehler", Toast.LENGTH_LONG).show() }
+                                    finally { busy = false }
+                                }
+                            },
+                            enabled = !st.self.caught && !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Mission erfüllt bestätigen") }
+                    }
+                }
+            }
+            if (st.self.role == "hunter" && mission?.possibleLocations?.isNotEmpty() == true) item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("❔ Mögliche Missionsstandorte", fontWeight = FontWeight.Bold)
+                        Text("Mission und ausgeloster Standort bleiben geheim. Alle möglichen Orte sind auf der Karte markiert.")
+                        mission.possibleLocations.forEach { Text("• ${it.name}") }
+                    }
+                }
+            }
+        }
         // Aktive Effekte
         if (st.effects.isNotEmpty()) {
             item {

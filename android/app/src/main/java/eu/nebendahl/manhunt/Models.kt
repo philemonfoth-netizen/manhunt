@@ -72,7 +72,24 @@ data class Settings(
     val hunterCallEnabled: Boolean = false,
     val spectatorDelaySec: Int = 120,
     val recordTrail: Boolean = false,
+    val gameMode: String = "convert",
 )
+
+data class GeoCoord(val lat: Double, val lng: Double)
+data class MissionSite(val id: String, val name: String, val lat: Double, val lng: Double, val radiusM: Double)
+data class RescueState(
+    val active: Boolean, val hasPrisoners: Boolean, val startedAt: Long?, val targetName: String?,
+    val durationSec: Int, val canSeeLive: Boolean, val liveDelaySec: Int,
+)
+data class MissionState(
+    val title: String?, val description: String?, val location: MissionSite?,
+    val possibleLocations: List<MissionSite>, val alarmAfterMin: Int, val alarmedAt: Long?,
+)
+data class GameplayState(
+    val mode: String = "convert", val prisonZone: List<GeoCoord> = emptyList(),
+    val rescue: RescueState? = null, val mission: MissionState? = null,
+)
+data class HunterAlert(val id: String, val ts: Long, val kind: String, val text: String)
 
 data class GameInfo(
     val code: String,
@@ -154,6 +171,8 @@ data class GameState(
     val privateMessages: List<PrivateMsg> = emptyList(),
     /** Spielleitung darf Fotos in die Galerie übernehmen (nur Admins) */
     val canFeature: Boolean = false,
+    val gameplay: GameplayState = GameplayState(),
+    val hunterAlerts: List<HunterAlert> = emptyList(),
 )
 
 data class LobbyInfo(
@@ -506,6 +525,29 @@ fun parseState(j: JSONObject): GameState {
             g.optJSONArray("cohosts")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList(),
         ),
         canFeature = j.optBoolean("canFeature"),
+        gameplay = j.optJSONObject("gameplay")?.let { gameplay ->
+            val rescue = gameplay.optJSONObject("rescue")
+            val mission = gameplay.optJSONObject("mission")
+            fun site(o: JSONObject?) = o?.let {
+                MissionSite(it.optString("id"), it.optString("name"), it.optDouble("lat"), it.optDouble("lng"), it.optDouble("radiusM", 75.0))
+            }
+            GameplayState(
+                mode = gameplay.optString("mode", s.optString("gameMode", "convert")),
+                prisonZone = gameplay.optJSONArray("prisonZone")?.objects()?.map { GeoCoord(it.getDouble("lat"), it.getDouble("lng")) } ?: emptyList(),
+                rescue = rescue?.let {
+                    RescueState(it.optBoolean("active"), it.optBoolean("hasPrisoners"), it.longOrNull("startedAt"), it.strOrNull("targetName"),
+                        it.optInt("durationSec"), it.optBoolean("canSeeLive"), it.optInt("liveDelaySec"))
+                },
+                mission = mission?.let {
+                    MissionState(it.strOrNull("title"), it.strOrNull("description"), site(it.optJSONObject("location")),
+                        it.optJSONArray("possibleLocations")?.objects()?.mapNotNull { item -> site(item) } ?: emptyList(),
+                        it.optInt("alarmAfterMin"), it.longOrNull("alarmedAt"))
+                },
+            )
+        } ?: GameplayState(mode = s.optString("gameMode", "convert")),
+        hunterAlerts = j.optJSONArray("hunterAlerts")?.objects()?.map {
+            HunterAlert(it.optString("id"), it.optLong("ts"), it.optString("kind"), it.optString("text"))
+        } ?: emptyList(),
         settings = Settings(
             locationIntervalSec = s.optInt("locationIntervalSec", 120),
             headStartMin = s.optInt("headStartMin", 0),
@@ -538,6 +580,7 @@ fun parseState(j: JSONObject): GameState {
             voiceEnabled = s.optBoolean("voiceEnabled", false),
             spectatorDelaySec = s.optInt("spectatorDelaySec", 120),
             recordTrail = s.optBoolean("recordTrail", false),
+            gameMode = s.optString("gameMode", if (s.optBoolean("caughtBecomeHunter", true)) "convert" else "classic"),
         ),
         self = SelfInfo(
             id = me.strOrNull("id"), name = me.optString("name"), role = me.optString("role"), caught = me.optBoolean("caught"),
@@ -609,11 +652,11 @@ fun GameState.isPlayer(): Boolean = self.role == "runner" || self.role == "hunte
 
 /** Soll das Handy den eigenen Standort an den Server schicken? */
 fun GameState.shouldShare(): Boolean =
-    game.status == "running" && !self.caught && isPlayer() &&
+    game.status == "running" && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer() &&
         (self.role == "runner" || settings.huntersVisibleToHunters || settings.huntersVisibleToRunners)
 
 /** Braucht die App überhaupt GPS (Teilen oder eigene Position/Entfernung anzeigen)? */
-fun GameState.needsGps(): Boolean = game.status == "running" && !self.caught && isPlayer()
+fun GameState.needsGps(): Boolean = game.status == "running" && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer()
 
 data class PhotoDue(val overdue: Boolean, val prevDue: Long, val nextDue: Long)
 

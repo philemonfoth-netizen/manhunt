@@ -460,6 +460,29 @@ private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, a
     val s = st.settings
     val ended = st.game.status == "ended"
     if (s.zoneEnabled) m.overlays.add(circle(m, GeoPoint(s.zoneLat, s.zoneLng), s.zoneRadiusM, C_ZONE, 18, dashed = true))
+    if (st.gameplay.prisonZone.size >= 3) {
+        m.overlays.add(Polygon(m).apply {
+            points = st.gameplay.prisonZone.map { GeoPoint(it.lat, it.lng) }
+            fillPaint.color = android.graphics.Color.argb(35, 198, 48, 30)
+            outlinePaint.color = C_HUNTER
+            outlinePaint.strokeWidth = 5f
+            title = "Gefängnis – Hunter dürfen diesen Bereich nicht betreten"
+        })
+    }
+    val mission = st.gameplay.mission
+    val selectedMissionLocation = mission?.location
+    val missionSites = selectedMissionLocation?.let { listOf(it) } ?: mission?.possibleLocations.orEmpty()
+    for (site in missionSites) {
+        val point = GeoPoint(site.lat, site.lng)
+        m.overlays.add(circle(m, point, site.radiusM, if (selectedMissionLocation != null) C_RUNNER else C_QUEST, 30, dashed = true))
+        m.overlays.add(Marker(m).apply {
+            id = "mission:" + site.id
+            position = point
+            title = if (selectedMissionLocation != null) "Missionsziel: ${site.name}" else "Möglicher Missionsstandort: ${site.name}"
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            icon = emojiPin(ctx, if (selectedMissionLocation != null) "🎯" else "❔", if (selectedMissionLocation != null) C_RUNNER else C_QUEST)
+        })
+    }
 
     fun colorOf(p: Player) = when {
         p.id == st.self.id -> C_SELF

@@ -104,7 +104,13 @@ const DEFAULTS = {
   livePenaltyUntil: 'nextRound', // 'nextRound': live bis zum Foto der nächsten Runde, 'upload': bis zum nächsten Foto
   liveIntervalSec: 5,            // Intervall im Live-Modus
   caughtEnabled: true,           // "Gefangen"-Funktion
+  gameMode: 'convert',           // classic | convert | prison | mission
   caughtBecomeHunter: true,      // Gefangene Runner spielen als Hunter weiter
+  prisonPolygon: [],
+  prisonRescueSeconds: 120,
+  prisonRescueLiveEnabled: false,
+  prisonRescueLiveDelaySec: 60,
+  missions: [],
   freezeImmunitySec: 120,        // nach einem Freeze sind Hunter so lange immun gegen den nächsten
   chatEnabled: true,             // Team-Chat
   allChatEnabled: true,          // zusätzlich ein Chat für alle (Runner, Hunter, Zuschauer lesen mit)
@@ -151,20 +157,24 @@ const LIMITS = {
   pickupSpacingM: [1000, 20000], pickupCollectM: [15, 200], pickupLifetimeMin: [2, 600], pickupSearchM: [300, 10000],
   maxSpeedKmh: [10, 500], freezeImmunitySec: [0, 1800], spectatorDelaySec: [0, 1800],
   supplyDropIntervalMin: [1, 240], supplyDropWarnMin: [0, 60], supplyDropAbilities: [1, 5],
+  prisonRescueSeconds: [10, 3600], prisonRescueLiveDelaySec: [0, 3600],
 };
-const ENUMS = { livePenaltyUntil: ['nextRound', 'upload'], antiVpn: ['off', 'warn', 'block'], antiSpoof: ['off', 'warn', 'block'] };
+const ENUMS = { gameMode: ['classic', 'convert', 'prison', 'mission'], livePenaltyUntil: ['nextRound', 'upload'], antiVpn: ['off', 'warn', 'block'], antiSpoof: ['off', 'warn', 'block'] };
 const toBool = (v) => v === true || v === 'true';
 const clampNum = (v, lo, hi, def) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def; };
 
 function sanitizeSettings(input, base = DEFAULTS) {
   const out = { ...DEFAULTS, ...base };
   out.zonePolygon = sanitizeZonePolygon(base.zonePolygon);
+  out.prisonPolygon = sanitizeZonePolygon(base.prisonPolygon);
   out.abilities = { ...defaultAbilities(), ...(base.abilities || {}) };
   out.quests = { ...defaultQuests(), ...(base.quests || {}) };
   out.customQuests = Array.isArray(base.customQuests) ? base.customQuests : [];
+  out.missions = sanitizeMissions(base.missions);
+  if (!Object.prototype.hasOwnProperty.call(base, 'gameMode')) out.gameMode = base.caughtBecomeHunter === false ? 'classic' : 'convert';
   if (!input || typeof input !== 'object') return out;
   for (const key of Object.keys(DEFAULTS)) {
-    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon') continue;
+    if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon' || key === 'prisonPolygon' || key === 'missions') continue;
     const v = input[key];
     if (ENUMS[key]) { if (ENUMS[key].includes(v)) out[key] = v; }
     else if (typeof DEFAULTS[key] === 'boolean') out[key] = toBool(v);
@@ -176,6 +186,11 @@ function sanitizeSettings(input, base = DEFAULTS) {
     }
   }
   if ('zonePolygon' in input) out.zonePolygon = sanitizeZonePolygon(input.zonePolygon);
+  if ('prisonPolygon' in input) out.prisonPolygon = sanitizeZonePolygon(input.prisonPolygon);
+  if ('missions' in input) out.missions = sanitizeMissions(input.missions);
+  if ('gameMode' in input) out.gameMode = ENUMS.gameMode.includes(input.gameMode) ? input.gameMode : out.gameMode;
+  else if ('caughtBecomeHunter' in input) out.gameMode = toBool(input.caughtBecomeHunter) ? 'convert' : 'classic';
+  out.caughtBecomeHunter = out.gameMode === 'convert';
   if (input.abilities && typeof input.abilities === 'object') {
     for (const [k, def] of Object.entries(ABILITIES)) {
       const v = input.abilities[k]; if (!v || typeof v !== 'object') continue;
@@ -228,6 +243,29 @@ function sanitizeSettings(input, base = DEFAULTS) {
   return out;
 }
 
+function sanitizeMissions(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 30).flatMap((mission) => {
+    const title = String(mission?.title || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80);
+    if (!title) return [];
+    const locations = (Array.isArray(mission.locations) ? mission.locations : []).slice(0, 20).flatMap((location) => {
+      const lat = Number(location?.lat), lng = Number(location?.lng);
+      if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) return [];
+      return [{
+        id: typeof location.id === 'string' && /^[a-z0-9]{4,12}$/.test(location.id) ? location.id : crypto.randomBytes(4).toString('hex'),
+        name: String(location.name || title).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80),
+        lat, lng, radiusM: Math.round(clampNum(location.radiusM, 15, 1000, 75)),
+      }];
+    });
+    return [{
+      id: typeof mission.id === 'string' && /^[a-z0-9]{4,12}$/.test(mission.id) ? mission.id : crypto.randomBytes(4).toString('hex'),
+      enabled: mission.enabled !== false && mission.enabled !== 'false',
+      title, description: String(mission.description || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 500),
+      alarmAfterMin: Math.round(clampNum(mission.alarmAfterMin, 0, 1440, 0)), locations,
+    }];
+  });
+}
+
 function sanitizeZonePolygon(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 100).flatMap((point) => {
@@ -252,6 +290,7 @@ for (const g of Object.values(db.games)) {
   g.settings = sanitizeSettings(g.settings, g.settings || DEFAULTS);
   g.effects ||= []; g.pickups ||= []; g.photos ||= []; g.messages ||= []; g.locations ||= []; g.chat ||= []; g.privateMessages ||= [];
   g.callParticipants ||= {}; g.callSignals ||= [];
+  g.hunterAlerts ||= [];
   g.cohosts ||= []; g.banned ||= [];
   for (const p of Object.values(g.players)) { migratePlayer(p); p.gameCode = g.code; }
   g.drawings ||= [];
@@ -686,10 +725,29 @@ function grantRandomAbility(g, pl, why) {
 
 function startGame(g) {
   if (g.status !== 'lobby') throw new HttpError(409, 'Spiel wurde schon gestartet');
+  if (g.settings.gameMode === 'prison' && g.settings.prisonPolygon.length < 3) throw new HttpError(409, 'Zeichne vor dem Start mindestens drei Eckpunkte für das Gefängnis ein.');
+  if (g.settings.gameMode === 'mission' && !g.settings.missions.some((mission) => mission.enabled && mission.locations.length)) {
+    throw new HttpError(409, 'Lege vor dem Start mindestens eine aktive Mission mit Missionsstandort an.');
+  }
   g.status = 'running'; g.startedAt = Date.now();
   g.effects = []; g.pickups = []; g.nextPickupAt = g.startedAt + 30000;
   const s = g.settings;
+  g.hunterAlerts = [];
+  g.missionPresence = null;
+  g.activeMission = null;
+  if (s.gameMode === 'mission') {
+    const missions = s.missions.filter((mission) => mission.enabled && mission.locations.length);
+    const mission = missions[Math.floor(Math.random() * missions.length)];
+    const location = mission.locations[Math.floor(Math.random() * mission.locations.length)];
+    g.activeMission = {
+      missionId: mission.id, locationId: location.id, title: mission.title, description: mission.description,
+      alarmAfterMin: mission.alarmAfterMin, startedAt: g.startedAt, alarmedAt: null, presence: null,
+      location: { ...location },
+    };
+  }
   for (const p of Object.values(g.players)) {
+    p.rescueProgress = null;
+    p.missionPresence = null;
     giveStartAbilities(g, p);
     p.nextQuestAt = g.startedAt + 60000 + Math.random() * 60000; // erste Quest nach 1–2 Minuten
   }
@@ -713,15 +771,16 @@ function endGame(g, reason, winner = null) {
     }
     // Übergelaufene zählen beim Sieg der Hunter mit
     if (winner === 'hunters' && p.role === 'hunter') award(p, 'wins', POINTS.caughtByHunterWin);
-    if (winner === 'runners' && p.role === 'runner' && !p.caught) {
+    if (winner === 'runners' && p.role === 'runner' && (!p.caught || g.settings.gameMode === 'mission')) {
       award(p, 'wins', POINTS.runnerWin);
-      if (!p.wasLive) award(p, 'cleanEscapes', 0);
+      if (!p.caught && !p.wasLive) award(p, 'cleanEscapes', 0);
     }
   }
   social.recordGame(g, winner);
   for (const p of Object.values(g.players)) {
     if (!isPlaying(p) || !p.accountId) continue;
-    const won = (winner === 'hunters' && p.role === 'hunter') || (winner === 'runners' && p.role === 'runner' && !p.caught);
+    const won = (winner === 'hunters' && p.role === 'hunter')
+      || (winner === 'runners' && p.role === 'runner' && (!p.caught || g.settings.gameMode === 'mission'));
     mailer.send(db.accounts[p.accountId], 'gameResult', {
       gameName: g.name, code: g.code, reason, won, points: p.points || 0, catches: p.gameCatches || 0,
       role: p.converted ? 'Runner (dann Hunter)' : p.role === 'runner' ? 'Runner' : 'Hunter', photoDays: g.photos.length && PHOTO_RETENTION_DAYS > 0 ? PHOTO_RETENTION_DAYS : 0,
@@ -730,12 +789,13 @@ function endGame(g, reason, winner = null) {
 }
 function resetGame(g) {
   g.status = 'lobby'; g.startedAt = null; g.endedAt = null;
+  g.activeMission = null; g.missionPresence = null; g.hunterAlerts = [];
   clearLocations(g); g.photos = []; g.messages = []; g.effects = []; g.pickups = []; g.chat = [];
   deletePhotoFiles(g.code); deleteVoiceFiles(g.code);
   for (const p of Object.values(g.players)) {
     // Übergelaufene werden wieder Runner
     if (p.converted) p.role = 'runner';
-    Object.assign(p, { gameCatches: 0, caught: false, caughtAt: null, caughtBy: null, converted: false, wasLive: false, lastLoc: null, abilities: {}, cooldowns: {}, quests: [], inbox: [], penalty: null, photoOrder: null, points: 0, gotStart: false, jokers: [], flags: {} });
+    Object.assign(p, { gameCatches: 0, caught: false, caughtAt: null, caughtBy: null, converted: false, wasLive: false, lastLoc: null, rescueProgress: null, missionPresence: null, abilities: {}, cooldowns: {}, quests: [], inbox: [], penalty: null, photoOrder: null, points: 0, gotStart: false, jokers: [], flags: {} });
   }
 }
 const chatLast = new Map();
@@ -801,7 +861,7 @@ function setCaught(g, target, value, by) {
       if (by.converted) award(by, 'revenge', 0);
       completeQuestsOfKind(g, by, 'catch');
     }
-    if (s.caughtBecomeHunter && g.status === 'running') {
+    if (s.gameMode === 'convert' && g.status === 'running') {
       // Seitenwechsel: Runner-Fähigkeiten weg, Hunter-Startausstattung dazu
       target.converted = true; target.caught = false; target.role = 'hunter';
       target.abilities = {}; target.cooldowns = {}; target.gotStart = false;
@@ -809,6 +869,9 @@ function setCaught(g, target, value, by) {
       target.nextQuestAt = Date.now() + 60000;
       inbox(target, '🔄 Du wurdest gefangen und jagst jetzt als Hunter mit!', 'bad');
       pushMsg(g, `${target.name} wurde gefangen und ist jetzt Hunter!`);
+    } else if (s.gameMode === 'prison') {
+      target.rescueProgress = null;
+      pushMsg(g, `${target.name} wurde gefangen und ins Gefängnis gebracht!`);
     } else {
       pushMsg(g, `${target.name} wurde gefangen!`);
     }
@@ -822,9 +885,71 @@ function setCaught(g, target, value, by) {
       target.quests = target.quests.filter((q) => q.status !== 'active');
     }
     target.caught = false; target.caughtBy = null; target.caughtAt = null;
+    target.rescueProgress = null;
     pushMsg(g, `${target.name} ist wieder als Runner im Spiel.`);
   }
   checkAllCaught(g);
+}
+
+function addHunterAlert(g, kind, text) {
+  g.hunterAlerts ||= [];
+  g.hunterAlerts.push({ id: rid(6), ts: Date.now(), kind, text });
+  g.hunterAlerts = g.hunterAlerts.slice(-50);
+  for (const hunter of huntersOf(g)) inbox(hunter, `🚨 ${text}`, 'bad');
+}
+function isInsidePolygon(polygon, lat, lng) {
+  if (!Array.isArray(polygon) || polygon.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i], b = polygon[j];
+    if ((a.lat > lat) !== (b.lat > lat) && lng < ((b.lng - a.lng) * (lat - a.lat)) / (b.lat - a.lat) + a.lng) inside = !inside;
+  }
+  return inside;
+}
+function progressPrisonRescue(g, rescuer, ts) {
+  if (g.settings.gameMode !== 'prison' || rescuer.role !== 'runner' || rescuer.caught) return false;
+  const prisoners = Object.values(g.players).filter((player) => player.role === 'runner' && player.caught)
+    .sort((a, b) => (a.caughtAt || 0) - (b.caughtAt || 0));
+  if (!prisoners.length || !isInsidePolygon(g.settings.prisonPolygon, rescuer.lastLoc.lat, rescuer.lastLoc.lng)) {
+    rescuer.rescueProgress = null;
+    return false;
+  }
+  const target = prisoners[0], previous = rescuer.rescueProgress;
+  const maxGap = Math.max(90000, (g.settings.locationIntervalSec * 2 + 30) * 1000);
+  if (!previous || previous.targetId !== target.id || ts <= previous.lastTs || ts - previous.lastTs > maxGap) {
+    rescuer.rescueProgress = { targetId: target.id, startedAt: ts, lastTs: ts };
+    addHunterAlert(g, 'rescue', 'Ein Runner versucht, einen Gefangenen zu befreien.');
+    return true;
+  }
+  previous.lastTs = ts;
+  const elapsed = ts - previous.startedAt;
+  if (elapsed < g.settings.prisonRescueSeconds * 1000) return true;
+  target.caught = false; target.caughtBy = null; target.caughtAt = null; target.rescueProgress = null;
+  target.quests = target.quests.filter((quest) => quest.status !== 'active');
+  target.abilities = {}; target.cooldowns = {}; target.gotStart = false;
+  giveStartAbilities(g, target);
+  rescuer.rescueProgress = null;
+  inbox(target, '🔓 Du wurdest befreit und bist wieder Runner!', 'good');
+  pushMsg(g, `${target.name} wurde befreit und ist wieder Runner!`);
+  checkAllCaught(g);
+  return true;
+}
+function progressMissionAlarm(g, runner, ts) {
+  const mission = g.activeMission;
+  if (g.settings.gameMode !== 'mission' || !mission || mission.alarmedAt || mission.alarmAfterMin <= 0
+    || runner.role !== 'runner' || runner.caught) return false;
+  const target = mission.location;
+  const inRadius = haversine(runner.lastLoc.lat, runner.lastLoc.lng, target.lat, target.lng) <= target.radiusM;
+  const previous = runner.missionPresence;
+  const maxGap = Math.max(90000, (g.settings.locationIntervalSec * 2 + 30) * 1000);
+  if (!inRadius) { runner.missionPresence = null; return false; }
+  if (!previous || ts <= previous.lastTs || ts - previous.lastTs > maxGap) runner.missionPresence = { startedAt: ts, lastTs: ts };
+  else previous.lastTs = ts;
+  mission.presence = { startedAt: runner.missionPresence.startedAt, lastTs: ts };
+  if (ts - runner.missionPresence.startedAt < mission.alarmAfterMin * 60000) return true;
+  mission.alarmedAt = Date.now();
+  addHunterAlert(g, 'mission', 'Alarm: Runner-Aktivität an einem möglichen Missionsstandort.');
+  return true;
 }
 
 /* ---------------- Fähigkeiten ---------------- */
@@ -1004,6 +1129,12 @@ function updatePenalties(g, now) {
 /** Warum ist ein Runner gerade live (exakt, alle paar Sekunden)? */
 function liveReason(g, pl, now) {
   if (g.status !== 'running' || pl.role !== 'runner' || pl.caught) return null;
+  if (g.settings.gameMode === 'prison' && g.settings.prisonRescueLiveEnabled && pl.rescueProgress
+    && now < pl.rescueProgress.startedAt + g.settings.prisonRescueSeconds * 1000
+    && now - pl.rescueProgress.lastTs <= Math.max(90000, (g.settings.locationIntervalSec * 2 + 30) * 1000)
+    && now >= pl.rescueProgress.startedAt + g.settings.prisonRescueLiveDelaySec * 1000) {
+    return { reason: 'rescue', until: pl.rescueProgress.startedAt + g.settings.prisonRescueSeconds * 1000 };
+  }
   if (pl.penalty) return { reason: pl.penalty.reason, until: null };
   const r = effectOn(g, 'radar', pl.id, now) || effectOn(g, 'ping', pl.id, now);
   return r ? { reason: r.key, until: r.until } : null;
@@ -1392,13 +1523,17 @@ function buildState(g, auth) {
 
   const canSee = (t) => {
     if (!isPlaying(t) && !(viewer && t.id === viewer.id)) return false; // andere Zuschauer haben keine Position
-    if (ended || overview || (viewer && t.id === viewer.id)) return true;
+    if (isAdmin || (viewer && t.id === viewer.id)) return true;
+    if (ended) return true;
+    if (t.caught) return false;
+    if (overview) return true;
     if (!active) return false;
     if (viewerRole === 'hunter') {
       if (t.role !== 'runner') return s.huntersVisibleToHunters;
       if (viewerFrozen > now) return false;
-      if (!isReleased) return false;
-      if (!liveReason(g, t, now) && hasEffect(g, 'cloak', t.id, now)) return false;
+      const live = liveReason(g, t, now);
+      if (!isReleased && live?.reason !== 'rescue') return false;
+      if (!live && hasEffect(g, 'cloak', t.id, now)) return false;
       return true;
     }
     return t.role === 'runner' ? s.runnersVisibleToRunners : s.huntersVisibleToRunners;
@@ -1535,6 +1670,29 @@ function buildState(g, auth) {
         position: message.position || null,
       };
     });
+  const activeMission = g.activeMission;
+  const gameplay = {
+    mode: s.gameMode,
+    prisonZone: s.gameMode === 'prison' ? s.prisonPolygon : [],
+    rescue: viewerRole === 'admin' || viewerRole === 'runner' ? {
+      active: !!viewer?.rescueProgress,
+      hasPrisoners: Object.values(g.players).some((player) => player.role === 'runner' && player.caught),
+      startedAt: viewer?.rescueProgress?.startedAt || null,
+      targetName: isAdmin && viewer?.rescueProgress ? g.players[viewer.rescueProgress.targetId]?.name || null : null,
+      durationSec: s.prisonRescueSeconds,
+      canSeeLive: s.prisonRescueLiveEnabled,
+      liveDelaySec: s.prisonRescueLiveDelaySec,
+    } : null,
+    mission: s.gameMode !== 'mission' || !activeMission ? null
+      : isAdmin || viewerRole === 'runner' ? {
+        title: activeMission.title, description: activeMission.description,
+        location: activeMission.location, alarmAfterMin: activeMission.alarmAfterMin,
+        alarmedAt: activeMission.alarmedAt, completedAt: activeMission.completedAt || null,
+      }
+        : { possibleLocations: s.missions.filter((mission) => mission.enabled)
+          .flatMap((mission) => mission.locations.map(({ id, name, lat, lng, radiusM }) => ({ id, name, lat, lng, radiusM }))) },
+  };
+  const visibleSettings = isAdmin ? s : { ...s, missions: [] };
   const gallerySet = new Set(db.gallery.map((x) => x.photoId));
   return {
     now,
@@ -1544,7 +1702,9 @@ function buildState(g, auth) {
     },
     // Spielleitung: darf Fotos in die Galerie übernehmen (nur Admins)?
     canFeature: isAdmin ? !!auth.mgr?.superAdmin : undefined,
-    settings: s,
+    settings: visibleSettings,
+    gameplay,
+    hunterAlerts: isAdmin || viewerRole === 'hunter' ? (g.hunterAlerts || []).slice(-20) : [],
     drawings: (g.drawings || [])
       .filter((drawing) => isAdmin || (drawing.visibility || 'hunters') === 'all' || (drawing.visibility || 'hunters') === viewerRole)
       .map(({ id, type, lat, lng, sizeM, points, label, createdBy, createdByRole, createdAt, visibility }) => ({
@@ -2221,6 +2381,13 @@ async function handleAdmin(req, res, url) {
   if (!act && m === 'PATCH') {
     const b = await readJSON(req);
     if (playing && g.status !== 'lobby' && b.settings) throw new HttpError(403, `${PLAYING_ADMIN} Einstellungen nur in der Lobby.`);
+    if (g.status === 'running' && b.settings) {
+      const updated = sanitizeSettings(b.settings, g.settings);
+      const fixedDuringGame = ['gameMode', 'prisonPolygon', 'prisonRescueSeconds', 'prisonRescueLiveEnabled', 'prisonRescueLiveDelaySec', 'missions'];
+      if (fixedDuringGame.some((key) => JSON.stringify(updated[key]) !== JSON.stringify(g.settings[key]))) {
+        throw new HttpError(409, 'Spielmodus, Gefängnisbereich und Missionen können während einer laufenden Runde nicht geändert werden.');
+      }
+    }
     if (b.name !== undefined) g.name = cleanText(b.name, 40) || g.name;
     if (b.settings) g.settings = sanitizeSettings(b.settings, g.settings);
     if (b.place !== undefined) setPlace(g, b.place);
@@ -2318,6 +2485,9 @@ async function handleAdmin(req, res, url) {
 /** Eine Position übernehmen (mit Anti-Cheat-Prüfung). Gibt false zurück, wenn sie verworfen wurde. */
 function acceptLocation(g, pl, lat, lng, acc, mock, ts = Date.now(), checkNow = true) {
   const s = g.settings;
+  if (s.gameMode === 'prison' && pl.role === 'hunter' && isInsidePolygon(s.prisonPolygon, lat, lng)) {
+    throw new HttpError(409, 'Hunter dürfen den Gefängnisbereich nicht betreten.');
+  }
   const prevLoc = pl.lastLoc;
   const reason = s.antiSpoof === 'off' ? null : checkSpoof(pl, prevLoc, lat, lng, acc, mock, s.maxSpeedKmh, ts);
   if (reason) {
@@ -2332,6 +2502,10 @@ function acceptLocation(g, pl, lat, lng, acc, mock, ts = Date.now(), checkNow = 
     for (const q of pl.quests) if (q.status === 'active' && questDef(g, q.key).kind === 'distance' && ts >= q.start) q.dist = (q.dist || 0) + d;
   }
   addLocation(g, { pid: pl.id, lat, lng, acc: Math.round(acc), ts });
+  if (checkNow && g.status === 'running') {
+    progressPrisonRescue(g, pl, ts);
+    progressMissionAlarm(g, pl, ts);
+  }
   if (checkNow && s.questsEnabled) checkQuests(g, pl, Date.now());
   return true;
 }
@@ -2353,6 +2527,7 @@ async function handleGame(req, res, url, code, rest) {
       code: g.code, name: g.name, status: g.status,
       runners: ps.filter((p) => p.role === 'runner').length, hunters: ps.filter((p) => p.role === 'hunter').length,
       settings: {
+        gameMode: s.gameMode,
         locationIntervalSec: s.locationIntervalSec, photosEnabled: s.photosEnabled,
         photoIntervalMin: s.photoIntervalMin, headStartMin: s.headStartMin,
         fuzzMeters: s.fuzzMeters, zoneEnabled: s.zoneEnabled,
@@ -2360,6 +2535,7 @@ async function handleGame(req, res, url, code, rest) {
         abilitiesEnabled: s.abilitiesEnabled, questsEnabled: s.questsEnabled, pickupsEnabled: s.pickupsEnabled,
         antiVpn: s.antiVpn, antiSpoof: s.antiSpoof,
         caughtBecomeHunter: s.caughtBecomeHunter, chatEnabled: s.chatEnabled, voiceEnabled: s.voiceEnabled, allChatEnabled: s.allChatEnabled,
+        prisonRescueSeconds: s.prisonRescueSeconds, prisonRescueLiveEnabled: s.prisonRescueLiveEnabled,
         spectatorsEnabled: s.spectatorsEnabled, spectatorDelaySec: s.spectatorDelaySec,
         supplyDropsEnabled: s.supplyDropsEnabled, supplyDropIntervalMin: s.supplyDropIntervalMin,
       },
@@ -2618,7 +2794,7 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'location' && m === 'POST') {
     if (!pl) throw new HttpError(403, 'Nur für Spieler');
     if (g.status !== 'running') throw new HttpError(409, 'Das Spiel läuft gerade nicht');
-    if (pl.caught) throw new HttpError(409, 'Du bist gefangen');
+    if (pl.caught && !(g.settings.gameMode === 'prison' && pl.role === 'runner')) throw new HttpError(409, 'Du bist gefangen');
     const b = await readJSON(req);
     const { lat, lng, acc, mock } = parseLoc(b);
     await vpnGate(req, g, pl);
@@ -2636,7 +2812,7 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'locations' && m === 'POST') {
     if (!pl) throw new HttpError(403, 'Nur für Spieler');
     if (g.status !== 'running') throw new HttpError(409, 'Das Spiel läuft gerade nicht');
-    if (pl.caught) throw new HttpError(409, 'Du bist gefangen');
+    if (pl.caught && !(g.settings.gameMode === 'prison' && pl.role === 'runner')) throw new HttpError(409, 'Du bist gefangen');
     const b = await readJSON(req);
     if (!Array.isArray(b.points)) throw new HttpError(400, 'points fehlt');
     await vpnGate(req, g, pl);
@@ -2647,7 +2823,14 @@ async function handleGame(req, res, url, code, rest) {
     let accepted = 0, rejected = 0;
     for (const x of pts) {
       if (pl.lastLoc && x.ts <= pl.lastLoc.ts) continue;
-      try { acceptLocation(g, pl, x.lat, x.lng, x.acc, x.mock, Math.min(x.ts, now), false); accepted++; }
+      try {
+        acceptLocation(g, pl, x.lat, x.lng, x.acc, x.mock, Math.min(x.ts, now), false);
+        accepted++;
+        if (g.status === 'running') {
+          progressPrisonRescue(g, pl, x.ts);
+          progressMissionAlarm(g, pl, x.ts);
+        }
+      }
       catch (e) { if (e instanceof HttpError) rejected++; else throw e; }
     }
     if (g.settings.questsEnabled) checkQuests(g, pl, now);
@@ -2833,11 +3016,28 @@ async function handleGame(req, res, url, code, rest) {
     const target = g.players[b.playerId];
     if (!target || !(target.role === 'runner' || target.converted)) throw new HttpError(404, 'Runner nicht gefunden');
     const value = b.caught !== false;
+    if (!value && g.settings.gameMode === 'prison' && target.caught) throw new HttpError(409, 'Im Gefängnis-Modus können Runner nur durch einen Befreiungsversuch befreit werden.');
     const isHunterOrAdmin = auth.admin || pl.role === 'hunter';
     const isSelf = pl && pl.id === target.id;
     if (!isHunterOrAdmin && !(isSelf && value)) throw new HttpError(403, 'Nicht erlaubt');
     if (pl && pl.role === 'hunter' && frozenUntil(g, pl.id, Date.now()) > Date.now()) throw new HttpError(409, 'Du bist eingefroren und kannst gerade niemanden fangen');
     setCaught(g, target, value, pl && pl.role === 'hunter' ? pl : null);
+    save(); notify(g.code);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  if (rest === 'mission/complete' && m === 'POST') {
+    if (!pl || pl.role !== 'runner') throw new HttpError(403, 'Nur Runner können die Mission bestätigen.');
+    if (g.status !== 'running' || g.settings.gameMode !== 'mission' || !g.activeMission) throw new HttpError(409, 'Es läuft gerade keine Mission.');
+    if (pl.caught) throw new HttpError(409, 'Du bist gefangen.');
+    const now = Date.now(), location = pl.lastLoc, target = g.activeMission.location;
+    const maxAge = Math.max(90000, g.settings.locationIntervalSec * 3 * 1000);
+    if (!location || now - location.ts > maxAge) throw new HttpError(409, 'Bitte teile zuerst einen aktuellen Standort.');
+    if (haversine(location.lat, location.lng, target.lat, target.lng) > target.radiusM) {
+      throw new HttpError(409, `Du musst dich innerhalb von ${target.radiusM} m am Missionsstandort befinden.`);
+    }
+    g.activeMission.completedAt = now;
+    endGame(g, 'Die Runner haben ihre geheime Mission erfüllt!', 'runners');
     save(); notify(g.code);
     return sendJSON(res, 200, { ok: true });
   }

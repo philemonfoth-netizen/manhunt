@@ -86,7 +86,7 @@
       s.abilitiesEnabled && 'Fähigkeiten wie Freeze, Tarnkappe oder Radar kannst du jederzeit einsetzen.',
       s.pickupsEnabled && 'An großen Orten (z. B. Supermärkten) liegen Fähigkeiten zum Einsammeln.',
       s.antiSpoof !== 'off' && 'GPS-Fälschungen und VPNs werden erkannt.',
-      s.caughtBecomeHunter && 'Wer gefangen wird, jagt ab dann als Hunter mit.',
+      ({ classic: 'Gefangene Runner scheiden aus.', convert: 'Wer gefangen wird, jagt ab dann als Hunter mit.', prison: 'Gefangene Runner können im eingezeichneten Gefängnis befreit werden.', mission: 'Die Runner müssen eine geheime Mission erfüllen.' })[s.gameMode],
       s.chatEnabled && `Jedes Team hat einen eigenen Chat${s.voiceEnabled ? ' mit Sprachnachrichten' : ''}.`,
     ].filter(Boolean);
     const err = h('p', { class: 'err', role: 'alert' });
@@ -143,7 +143,7 @@
 
   const me = () => S.self;
   const isPlayer = () => S && (S.self.role === 'runner' || S.self.role === 'hunter');
-  const shouldShare = () => S && S.game.status === 'running' && !S.self.caught && isPlayer()
+  const shouldShare = () => S && S.game.status === 'running' && (!S.self.caught || (S.settings.gameMode === 'prison' && S.self.role === 'runner')) && isPlayer()
     && (S.self.role === 'runner' || S.settings.huntersVisibleToHunters || S.settings.huntersVisibleToRunners);
 
   /* --- Ton, Vibration, Bildschirm wach --- */
@@ -556,6 +556,19 @@
     updateDrawings();
     for (const l of layers.extras) l.remove();
     layers.extras = [];
+    const prison = S.gameplay?.prisonZone || [];
+    if (prison.length >= 3) layers.extras.push(L.polygon(prison.map((p) => [p.lat, p.lng]), {
+      color: '#c7301f', weight: 3, fillOpacity: 0.12,
+    }).bindTooltip('Gefängnis – Hunter dürfen diesen Bereich nicht betreten').addTo(map));
+    const mission = S.gameplay?.mission;
+    const missionSites = mission?.location ? [mission.location] : (mission?.possibleLocations || []);
+    for (const site of missionSites) {
+      const activeTarget = !!mission?.location;
+      const icon = L.divIcon({ className: '', html: `<div class="pickup-pin">${activeTarget ? '🎯' : '❔'}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+      layers.extras.push(L.marker([site.lat, site.lng], { icon }).addTo(map)
+        .bindTooltip(activeTarget ? `Missionsziel: ${esc(site.name)}` : `Möglicher Missionsstandort: ${esc(site.name)}`),
+      L.circle([site.lat, site.lng], { radius: site.radiusM, color: activeTarget ? '#0f8a4a' : '#6a55bc', weight: 2, dashArray: '6 6', fillOpacity: 0.05 }).addTo(map));
+    }
     for (const pu of S.pickups || []) {
       const icon = L.divIcon({ className: '', html: `<div class="pickup-pin${pu.drop ? ' drop' : ''}">${pu.drop ? '📦' : '🎁'}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
       const mk = L.marker([pu.lat, pu.lng], { icon }).addTo(map).bindPopup(() => pickupPopup(pu));
@@ -813,10 +826,37 @@
       h('a', { class: 'btn', href: `/api/g/${CODE}/photos.zip?t=${encodeURIComponent(TOKEN)}` }, '⬇️ Als ZIP herunterladen')));
     if (isPlayer() && g.status !== 'ended') kids.push(inviteCard());
     kids.push(MH.pushCard());
+    if (g.status === 'running' && s.gameMode === 'prison' && r === 'runner' && S.gameplay?.rescue) {
+      const rescue = S.gameplay.rescue;
+      if (me().caught) kids.push(card('gold', h('h3', {}, '🔒 Auf dem Weg ins Gefängnis'), h('p', {}, 'Dein Standort ist nur für dich und die Spielleitung sichtbar. Sobald du im Gefängnisbereich bist, kannst du von einem Runner befreit werden.')));
+      else if (rescue.hasPrisoners) kids.push(card('gold',
+        h('h3', {}, rescue.active ? '🛟 Befreiungsversuch läuft' : '🛟 Gefangene befreien'),
+        h('p', {}, rescue.active
+          ? `Bleib im Gefängnisbereich. Noch ` : `Geh zum roten Gefängnisbereich auf der Karte und bleib dort ${rescue.durationSec} Sekunden, um einen Gefangenen zu befreien. `,
+          rescue.active ? clk('until', rescue.startedAt + rescue.durationSec * 1000) : ''),
+        rescue.canSeeLive && h('p', { class: 'small muted' }, `Hunter sehen deinen Live-Standort nach ${rescue.liveDelaySec} Sekunden.`)));
+    }
+    if (g.status === 'running' && s.gameMode === 'mission' && S.gameplay?.mission) {
+      const mission = S.gameplay.mission;
+      if (r === 'runner') kids.push(card('gold', h('h3', {}, `🎯 Mission: ${mission.title}`),
+        h('p', {}, mission.description || 'Erreicht den Missionsstandort.'),
+        h('p', {}, `Ziel: ${mission.location.name}. `, mission.alarmAfterMin > 0 ? `Bleibt ihr ${mission.alarmAfterMin} Minuten dort, werden die Hunter alarmiert.` : ''),
+        h('button', { class: 'btn big', disabled: me().caught, onclick: completeMission }, 'Mission erfüllt bestätigen')));
+      else if (r === 'hunter') kids.push(card('', h('h3', {}, '❔ Mögliche Missionsstandorte'),
+        h('p', {}, 'Die Mission und der ausgeloste Standort bleiben geheim. Auf der Karte sind alle möglichen Standorte markiert.'),
+        h('ul', {}, (mission.possibleLocations || []).map((site) => h('li', {}, site.name)))));
+      else if (r === 'admin' && mission.location) kids.push(card('', h('h3', {}, `🎯 Ausgeloste Mission: ${mission.title}`),
+        h('p', {}, mission.description || ''), h('p', {}, `Ausgeloster Standort: ${mission.location.name}`),
+        mission.alarmAfterMin > 0 ? h('p', {}, `Hunter-Alarm nach ${mission.alarmAfterMin} Minuten am Missionspunkt.`) : null));
+    }
+    if ((r === 'hunter' || r === 'admin') && (S.hunterAlerts || []).length) {
+      kids.push(card('danger', h('h3', {}, '🚨 Hunter-Alarm'),
+        h('ul', {}, S.hunterAlerts.slice(-5).reverse().map((alert) => h('li', {}, clk('ago', alert.ts), ' · ', alert.text)))));
+    }
     if (r === 'runner' && s.photosEnabled && g.status !== 'ended') kids.push(photoCard());
     if (r === 'hunter' && s.photosEnabled && g.status === 'running') kids.push(hunterPhotoCard());
     if (r === 'hunter' && s.showDistance && g.status === 'running') kids.push(distanceCard());
-    if (r === 'runner' && s.caughtEnabled && g.status === 'running') {
+    if (r === 'runner' && s.caughtEnabled && g.status === 'running' && s.gameMode !== 'prison') {
       kids.push(me().caught
         ? card('gold', h('h3', {}, 'Du wurdest gefangen'), h('p', {}, 'Danke fürs Mitspielen! Dein Standort wird nicht mehr geteilt.'))
         : card('', h('button', { class: 'btn light big', onclick: () => confirm('Wirklich als gefangen melden?') && setCaught(me().id, true) }, 'Ich wurde gefangen')));
@@ -1292,6 +1332,10 @@
     try { await api(`/api/g/${CODE}/caught`, { method: 'POST', token: TOKEN, body: { playerId: pid, caught } }); refresh(); }
     catch (e) { toast(e.message); }
   }
+  async function completeMission() {
+    try { await api(`/api/g/${CODE}/mission/complete`, { method: 'POST', token: TOKEN, body: {} }); refresh(); }
+    catch (e) { toast(e.message); }
+  }
   function renderPlayers() {
     const r = me().role, g = S.game;
     const canCatch = (r === 'hunter' || r === 'admin') && S.settings.caughtEnabled && g.status === 'running';
@@ -1306,7 +1350,7 @@
       if (p.caught) flags.push(h('span', { class: 'chip plain' }, 'gefangen'));
       const btns = [];
       if (p.loc && map) btns.push(h('button', { class: 'btn small light', onclick: () => { map.setView([p.loc.lat, p.loc.lng], Math.max(map.getZoom(), 16)); window.scrollTo({ top: 0, behavior: 'smooth' }); const mk = layers.markers.get(p.id); if (mk) mk.openPopup(); } }, 'Auf Karte'));
-      if (canCatch && p.role === 'runner') btns.push(h('button', { class: 'btn small light', onclick: () => (p.caught ? setCaught(p.id, false) : confirm(`${p.name} als gefangen markieren?`) && setCaught(p.id, true)) }, p.caught ? 'Wieder frei' : 'Gefangen'));
+      if (canCatch && p.role === 'runner' && !(p.caught && S.settings.gameMode === 'prison')) btns.push(h('button', { class: 'btn small light', onclick: () => (p.caught ? setCaught(p.id, false) : confirm(`${p.name} als gefangen markieren?`) && setCaught(p.id, true)) }, p.caught ? 'Wieder frei' : 'Gefangen'));
       if (r === 'admin') btns.push(h('button', { class: 'btn small light', onclick: async () => { if (!confirm(`${p.name} aus dem Spiel entfernen?`)) return; try { await api(`/api/admin/games/${CODE}/kick`, { method: 'POST', token: TOKEN, body: { playerId: p.id } }); } catch (e) { toast(e.message); } } }, 'Entfernen'));
       if (r === 'admin') btns.push(h('button', { class: 'btn small light', title: 'Entfernen und sperren: kann nicht wieder beitreten', onclick: async () => { if (!confirm(`${p.name} entfernen und für diese Runde sperren?`)) return; try { await api(`/api/admin/games/${CODE}/ban`, { method: 'POST', token: TOKEN, body: { playerId: p.id } }); toast('Gesperrt'); } catch (e) { toast(e.message); } } }, '🚫 Sperren'));
       if (r !== 'admin' && p.id !== me().id) btns.push(h('button', { class: 'btn small light', title: 'An Admins und Spielleitung melden', onclick: async () => {

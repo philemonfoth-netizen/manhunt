@@ -395,6 +395,11 @@ object GameRepository {
         withContext(Dispatchers.IO) { Api.setCaught(s.code, s.token, playerId, caught); runCatching { refresh(s) } }
     }
 
+    suspend fun completeMission() {
+        val s = session.value ?: return
+        withContext(Dispatchers.IO) { Api.completeMission(s.code, s.token); runCatching { refresh(s) } }
+    }
+
     /** null = gespeichert, sonst Warnung vom Server */
     suspend fun uploadPhoto(jpeg: ByteArray, questId: String? = null): String? {
         val s = session.value ?: return null

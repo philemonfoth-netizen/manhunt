@@ -554,7 +554,7 @@ private fun PlayersTab(st: GameState, serverNow: Long, showOnMap: (String) -> Un
                         if (p.loc != null || (p.id == st.self.id && fix != null)) {
                             TextButton(onClick = { showOnMap(p.id) }) { Text("Karte") }
                         }
-                        if (meHunter && running && st.settings.caughtEnabled && p.role == "runner") {
+                        if (meHunter && running && st.settings.caughtEnabled && p.role == "runner" && !(p.caught && st.gameplay.mode == "prison")) {
                             if (p.caught) TextButton(onClick = { setCaught(p.id, false) }) { Text("Wieder frei") }
                             else Button(
                                 onClick = { confirmCatch = p },

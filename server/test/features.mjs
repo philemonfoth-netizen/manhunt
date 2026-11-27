@@ -121,6 +121,56 @@ ok((await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => m
   && !(await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Runner-Ansage'), 'Admin-Teamnachrichten erreichen nur den ausgewählten Teamchat');
 ok((await api(`/api/g/${C}/state`, { token: R.token })).chat.some((message) => message.text === 'Ansage an alle')
   && (await api(`/api/g/${C}/state`, { token: R2.token })).chat.some((message) => message.text === 'Ansage an alle'), 'Admin-Nachricht an alle erreicht Spieler auch bei deaktiviertem Alle-Chat');
+
+console.log('Spielmodi: Gefängnis und Mission');
+const jail = await api('/api/admin/games', { token: T, body: { name: 'Gefängnis-Test', settings: {
+  gameMode: 'prison', locationIntervalSec: 10, prisonRescueSeconds: 10, prisonRescueLiveEnabled: true,
+  prisonRescueLiveDelaySec: 0, prisonPolygon: [{ lat: 52.48, lng: 13.39 }, { lat: 52.49, lng: 13.39 }, { lat: 52.49, lng: 13.41 }, { lat: 52.48, lng: 13.41 }],
+} } });
+const JR = await api(`/api/g/${jail.code}/join`, { acc: A.Rolf.token, body: { role: 'runner' } });
+const JH = await api(`/api/g/${jail.code}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
+const JHELP = await api(`/api/g/${jail.code}/join`, { acc: A.Zoe.token, body: { role: 'runner' } });
+await api(`/api/admin/games/${jail.code}/start`, { token: T, body: {} });
+await sleep(8100);
+await api(`/api/g/${jail.code}/location`, { token: JH.token, body: { lat: 52.51, lng: 13.4, acc: 5 } });
+await sleep(8100);
+ok((await api(`/api/g/${jail.code}/location`, { token: JH.token, body: { lat: 52.485, lng: 13.4, acc: 5 } })).http === 409,
+  'Hunter-Standorte im Gefängnisbereich werden serverseitig abgelehnt');
+await api(`/api/g/${jail.code}/caught`, { token: T, body: { playerId: JR.id, caught: true } });
+ok((await api(`/api/g/${jail.code}/caught`, { token: T, body: { playerId: JR.id, caught: false } })).http === 409,
+  'Spielleitung kann Gefangene im Gefängnis-Modus nicht per Knopfdruck freilassen');
+await api(`/api/g/${jail.code}/location`, { token: JR.token, body: { lat: 52.485, lng: 13.4, acc: 5 } });
+ok((await api(`/api/g/${jail.code}/state`, { token: JH.token })).players.find((player) => player.id === JR.id).loc === null
+  && (await api(`/api/g/${jail.code}/state`, { token: JR.token })).players.find((player) => player.id === JR.id).loc.lat === 52.485,
+  'Gefangener Runner kann zum Gefängnis navigieren, ohne seine Position an Hunter preiszugeben');
+await api(`/api/g/${jail.code}/location`, { token: JHELP.token, body: { lat: 52.485, lng: 13.4, acc: 5 } });
+ok((await api(`/api/g/${jail.code}/state`, { token: JH.token })).hunterAlerts.some((alert) => alert.kind === 'rescue'),
+  'Befreiungsversuch löst einen Hunter-Alarm aus');
+await sleep(10100);
+await api(`/api/g/${jail.code}/location`, { token: JHELP.token, body: { lat: 52.485, lng: 13.4, acc: 5 } });
+ok(!(await api(`/api/g/${jail.code}/state`, { token: JR.token })).self.caught, 'Runner wird nach konstanter Aufenthaltszeit im Gefängnis befreit');
+const missionGame = await api('/api/admin/games', { token: T, body: { name: 'Mission-Test', settings: {
+  gameMode: 'mission', missions: [{ title: 'Geheime Aufgabe', description: 'Hole den Umschlag', alarmAfterMin: 0, enabled: true, locations: [
+    { name: 'Park', lat: 52.52, lng: 13.42, radiusM: 100 }, { name: 'Brücke', lat: 52.53, lng: 13.43, radiusM: 100 },
+  ] }],
+} } });
+const MR = await api(`/api/g/${missionGame.code}/join`, { acc: A.Rolf.token, body: { role: 'runner' } });
+const MH = await api(`/api/g/${missionGame.code}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
+await api(`/api/admin/games/${missionGame.code}/start`, { token: T, body: {} });
+const runnerMission = await api(`/api/g/${missionGame.code}/state`, { token: MR.token });
+const hunterMission = await api(`/api/g/${missionGame.code}/state`, { token: MH.token });
+ok(runnerMission.gameplay.mission.title === 'Geheime Aufgabe' && runnerMission.gameplay.mission.location,
+  'Runner erhalten die ausgeloste Mission und den Missionsstandort');
+ok(!hunterMission.gameplay.mission.title && !hunterMission.gameplay.mission.location
+  && hunterMission.gameplay.mission.possibleLocations.length === 2 && hunterMission.settings.missions.length === 0,
+  'Hunter sehen mögliche Missionsstandorte, aber weder Mission noch ausgelosten Standort');
+await api(`/api/g/${missionGame.code}/location`, { token: MR.token, body: {
+  lat: runnerMission.gameplay.mission.location.lat, lng: runnerMission.gameplay.mission.location.lng, acc: 5,
+} });
+ok((await api(`/api/g/${missionGame.code}/mission/complete`, { method: 'POST', token: MR.token, body: {} })).http === 200
+  && (await api(`/api/g/${missionGame.code}/state`, { token: T })).game.status === 'ended',
+  'Runner können die am Standort serverseitig geprüfte Mission erfüllen und gewinnen');
+
 const callAdmin = await api(`/api/g/${C}/call`, { token: T });
 const callHunter = await api(`/api/g/${C}/call`, { token: H.token });
 ok(callAdmin.http === 200 && callAdmin.iceServers.some((server) => server.urls), 'Spielleitung kann dem Hunter-Anruf als Zuhörer mit ICE-Konfiguration beitreten');

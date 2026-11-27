@@ -74,10 +74,24 @@
       { k: 'supplyDropAbilities', t: 'num', label: 'Fähigkeiten pro Abwurf' },
     ] },
     { group: 'Spielende', items: [
+      { k: 'gameMode', t: 'select', label: 'Spielmodus', options: [
+        ['classic', 'Klassisch – gefangen bedeutet ausgeschieden'],
+        ['convert', 'Überläufer – gefangen wird man Hunter'],
+        ['prison', 'Gefängnis – Runner können Gefangene befreien'],
+        ['mission', 'Mission – Runner erfüllen ein geheimes Ziel'],
+      ] },
       { k: 'caughtEnabled', t: 'bool', label: '„Gefangen“-Funktion (Hunter markieren Runner als gefangen)' },
-      { k: 'caughtBecomeHunter', t: 'bool', label: 'Gefangene Runner spielen automatisch als Hunter weiter' },
       { k: 'autoEndWhenAllCaught', t: 'bool', label: 'Spiel endet, sobald alle Runner gefangen sind' },
       { k: 'autoEndAfterMin', t: 'num', label: 'Spiel endet automatisch nach (Minuten)', hint: '0 = kein Zeitlimit. Bei Zeitablauf gewinnen die Runner.' },
+    ] },
+    { group: 'Gefängnis-Modus', items: [
+      { k: 'prisonRescueSeconds', t: 'num', label: 'Befreiungszeit (Sekunden)', hint: 'So lange muss ein Runner im Gefängnisbereich bleiben.' },
+      { k: 'prisonRescueLiveEnabled', t: 'bool', label: 'Befreienden Runner live für Hunter sichtbar machen' },
+      { k: 'prisonRescueLiveDelaySec', t: 'num', label: 'Live-Standort nach (Sekunden)', hint: 'Zeit ab Beginn des Befreiungsversuchs; 0 = sofort.' },
+      { k: '_prisonMap', t: 'prisonMap' },
+    ] },
+    { group: 'Missions-Modus', items: [
+      { k: '_missions', t: 'missions' },
     ] },
     { group: 'Spielzone', items: [
       { k: 'zoneEnabled', t: 'bool', label: 'Spielzone aktivieren, Warnung beim Verlassen' },
@@ -271,6 +285,82 @@
             h('div', { class: 'row' },
               h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.zonePolygon.pop(); draw(); } }, 'Letzten Punkt entfernen'),
               h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.zonePolygon = []; draw(); } }, 'Polygon löschen'))));
+        } else if (f.t === 'prisonMap') {
+          nested.prisonPolygon = Array.isArray(values.prisonPolygon) ? values.prisonPolygon.map((p) => ({ lat: p.lat, lng: p.lng })) : [];
+          let prisonMap = null, prisonShape = null, prisonVertices = [];
+          const mapEl = h('div', { class: 'zone-map', role: 'application', 'aria-label': 'Gefängnisbereich einzeichnen' });
+          const summary = h('p', { class: 'hint' });
+          const draw = () => {
+            summary.textContent = `${nested.prisonPolygon.length} Eckpunkte. Mindestens drei Punkte sind für den Gefängnisbereich erforderlich.`;
+            if (!prisonMap) return;
+            if (prisonShape) { prisonShape.remove(); prisonShape = null; }
+            for (const marker of prisonVertices) marker.remove();
+            prisonVertices = nested.prisonPolygon.map((p) => L.circleMarker([p.lat, p.lng], { radius: 5, color: '#14201a', fillColor: '#c7301f', fillOpacity: 1 }).addTo(prisonMap));
+            if (nested.prisonPolygon.length > 1) {
+              const points = nested.prisonPolygon.map((p) => [p.lat, p.lng]);
+              prisonShape = nested.prisonPolygon.length >= 3
+                ? L.polygon(points, { color: '#c7301f', weight: 4, fillOpacity: 0.16 }).addTo(prisonMap)
+                : L.polyline(points, { color: '#c7301f', weight: 4, dashArray: '6 6' }).addTo(prisonMap);
+            }
+          };
+          const initPrisonMap = () => {
+            if (prisonMap) { prisonMap.invalidateSize(); return; }
+            const center = nested.prisonPolygon[0] || { lat: Number(values.zoneLat) || 51.16, lng: Number(values.zoneLng) || 10.45 };
+            prisonMap = L.map(mapEl).setView([center.lat, center.lng], nested.prisonPolygon.length ? 15 : 6);
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' }).addTo(prisonMap);
+            prisonMap.on('click', (event) => {
+              if (nested.prisonPolygon.length >= 100) { toast('Der Gefängnisbereich kann höchstens 100 Eckpunkte haben.'); return; }
+              nested.prisonPolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng }); draw();
+            });
+            draw();
+            if (nested.prisonPolygon.length >= 3) prisonMap.fitBounds(prisonShape.getBounds(), { padding: [12, 12] });
+          };
+          box.addEventListener('toggle', () => { if (box.open) requestAnimationFrame(initPrisonMap); });
+          inner.append(h('div', { class: 'stack' },
+            h('b', {}, 'Gefängnisbereich einzeichnen'),
+            h('p', { class: 'hint' }, 'Klicke mindestens drei Punkte. Hunter-Standorte innerhalb dieses Bereichs werden vom Server abgelehnt.'),
+            mapEl, summary,
+            h('div', { class: 'row' },
+              h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.prisonPolygon.pop(); draw(); } }, 'Letzten Punkt entfernen'),
+              h('button', { class: 'btn small light', type: 'button', onclick: () => { nested.prisonPolygon = []; draw(); } }, 'Bereich löschen'))));
+        } else if (f.t === 'missions') {
+          const list = h('div', { class: 'stack' });
+          nested.missions = [];
+          const addMission = (mission = {}) => {
+            const row = { id: mission.id, locations: [] };
+            row.enabled = h('input', { type: 'checkbox', checked: mission.enabled !== false });
+            row.title = h('input', { type: 'text', maxlength: '80', value: mission.title || '', placeholder: 'Missionsname' });
+            row.description = h('textarea', { maxlength: '500', rows: '2', placeholder: 'Aufgabe für die Runner' }, mission.description || '');
+            row.alarm = h('input', { type: 'number', min: '0', max: '1440', value: mission.alarmAfterMin ?? 0 });
+            const locations = h('div', { class: 'stack' });
+            const addLocation = (site = {}) => {
+              const place = {
+                id: site.id,
+                name: h('input', { type: 'text', maxlength: '80', value: site.name || '', placeholder: 'Standortname' }),
+                lat: h('input', { type: 'number', step: 'any', value: site.lat ?? '', placeholder: 'Breitengrad' }),
+                lng: h('input', { type: 'number', step: 'any', value: site.lng ?? '', placeholder: 'Längengrad' }),
+                radius: h('input', { type: 'number', min: '15', max: '1000', value: site.radiusM ?? 75, title: 'Radius (m)' }),
+              };
+              const card = h('div', { class: 'row' }, place.name, place.lat, place.lng, place.radius,
+                h('button', { class: 'btn small light', type: 'button', onclick: () => { card.remove(); row.locations = row.locations.filter((x) => x !== place); } }, 'Entfernen'),
+                h('button', { class: 'btn small light', type: 'button', onclick: () => navigator.geolocation.getCurrentPosition((p) => {
+                  place.lat.value = p.coords.latitude.toFixed(6); place.lng.value = p.coords.longitude.toFixed(6);
+                }, () => toast('Standort nicht verfügbar'), { enableHighAccuracy: true, timeout: 15000 }) }, '📍 Mein Standort'));
+              row.locations.push(place); locations.append(card);
+            };
+            for (const site of mission.locations || []) addLocation(site);
+            const card = h('div', { class: 'card stack' },
+              h('div', { class: 'row' }, row.enabled, row.title,
+                h('button', { class: 'btn small light', type: 'button', onclick: () => { card.remove(); nested.missions = nested.missions.filter((x) => x !== row); } }, 'Mission entfernen')),
+              row.description,
+              h('label', {}, 'Alarm, wenn Runner so lange am Missionspunkt bleiben (Minuten; 0 = aus)', row.alarm),
+              h('h5', {}, 'Mögliche Standorte'), locations,
+              h('button', { class: 'btn small light', type: 'button', onclick: () => addLocation() }, '➕ Standort hinzufügen'));
+            nested.missions.push(row); list.append(card);
+          };
+          for (const mission of values.missions || []) addMission(mission);
+          inner.append(h('p', { class: 'hint' }, 'Beim Start werden eine aktive Mission und einer ihrer Standorte zufällig ausgewählt. Hunter sehen alle möglichen Standorte, aber weder die Mission noch den ausgewählten Standort.'),
+            list, h('button', { class: 'btn small', type: 'button', onclick: () => addMission() }, '➕ Mission hinzufügen'));
         }
       }
       root.append(box);
@@ -279,6 +369,14 @@
       const out = {};
       for (const [k, i] of Object.entries(inputs)) out[k] = i.type === 'checkbox' ? i.checked : i.tagName === 'SELECT' ? i.value : Number(i.value);
       if (nested.zonePolygon) out.zonePolygon = nested.zonePolygon.map((p) => ({ ...p }));
+      if (nested.prisonPolygon) out.prisonPolygon = nested.prisonPolygon.map((p) => ({ ...p }));
+      if (nested.missions) out.missions = nested.missions.filter((mission) => mission.title.value.trim()).map((mission) => ({
+        id: mission.id, enabled: mission.enabled.checked, title: mission.title.value, description: mission.description.value,
+        alarmAfterMin: Number(mission.alarm.value),
+        locations: mission.locations.filter((site) => site.name.value.trim() && site.lat.value !== '' && site.lng.value !== '').map((site) => ({
+          id: site.id, name: site.name.value, lat: Number(site.lat.value), lng: Number(site.lng.value), radiusM: Number(site.radius.value),
+        })),
+      }));
       if (nested.abilities) {
         out.abilities = {};
         for (const [k, x] of Object.entries(nested.abilities)) out.abilities[k] = { enabled: x.en.checked, start: Number(x.st.value), obtainable: x.ob.checked, cooldownSec: Number(x.cd.value), ...(x.du ? { durationSec: Number(x.du.value) } : {}) };

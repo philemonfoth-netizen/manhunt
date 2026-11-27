@@ -132,7 +132,7 @@ class TrackingService : Service() {
                 stopSelf()
             }
             st.game.status == "lobby" -> { stopLocation(); setText("Warte auf den Spielstart") }
-            st.self.caught -> { stopLocation(); Notif.cancelPhotoAlarm(this); setText("Du wurdest gefangen") }
+            st.self.caught && st.gameplay.mode != "prison" -> { stopLocation(); Notif.cancelPhotoAlarm(this); setText("Du wurdest gefangen") }
             !st.isPlayer() -> { stopLocation(); setText("Du schaust zu") }
             else -> {
                 val serverNow = System.currentTimeMillis() + GameRepository.clockOffset

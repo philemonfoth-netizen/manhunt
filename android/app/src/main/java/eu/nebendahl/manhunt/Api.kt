@@ -161,6 +161,10 @@ object Api {
         json(post("/api/g/$code/caught", token, JSONObject().put("playerId", playerId).put("caught", caught)))
     }
 
+    fun completeMission(code: String, token: String) {
+        json(post("/api/g/$code/mission/complete", token, JSONObject()))
+    }
+
     fun useAbility(code: String, token: String, key: String, targetId: String?) {
         val b = JSONObject().put("key", key)
         if (targetId != null) b.put("targetId", targetId)

@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +63,8 @@ private sealed class F(val key: String, val label: String, val hint: String? = n
     class Bool(key: String, label: String, hint: String? = null) : F(key, label, hint)
     class Num(key: String, label: String, hint: String? = null, val decimal: Boolean = false) : F(key, label, hint)
     class Sel(key: String, label: String, val options: List<Pair<String, String>>, hint: String? = null) : F(key, label, hint)
+    class Polygon(key: String, label: String, hint: String? = null) : F(key, label, hint)
+    class Missions(key: String, label: String, hint: String? = null) : F(key, label, hint)
 }
 
 private val GROUPS: List<Pair<String, List<F>>> = listOf(
@@ -113,9 +116,23 @@ private val GROUPS: List<Pair<String, List<F>>> = listOf(
     ),
     "Spielende" to listOf(
         F.Bool("caughtEnabled", "„Gefangen“-Funktion"),
-        F.Bool("caughtBecomeHunter", "Gefangene spielen als Hunter weiter"),
+        F.Sel("gameMode", "Spielmodus", listOf(
+            "classic" to "Klassisch – gefangen bedeutet ausgeschieden",
+            "convert" to "Überläufer – gefangen wird man Hunter",
+            "prison" to "Gefängnis – Runner können Gefangene befreien",
+            "mission" to "Mission – Runner erfüllen ein geheimes Ziel",
+        )),
         F.Bool("autoEndWhenAllCaught", "Ende, wenn alle gefangen sind"),
         F.Num("autoEndAfterMin", "Zeitlimit (Minuten, 0 = keins)"),
+    ),
+    "Gefängnis-Modus" to listOf(
+        F.Num("prisonRescueSeconds", "Befreiungszeit (Sekunden)"),
+        F.Bool("prisonRescueLiveEnabled", "Befreienden Runner live für Hunter sichtbar machen"),
+        F.Num("prisonRescueLiveDelaySec", "Live-Standort nach (Sekunden)", "Zeit ab Beginn des Befreiungsversuchs; 0 = sofort"),
+        F.Polygon("prisonPolygon", "Gefängnisbereich", "Mindestens drei Zeilen im Format Breitengrad, Längengrad; Hunter dürfen diesen Bereich nicht betreten."),
+    ),
+    "Missions-Modus" to listOf(
+        F.Missions("missions", "Missionen", "Beim Start wird eine Mission und einer ihrer möglichen Standorte ausgelost. Hunter sehen alle Orte, nicht aber Mission oder ausgelosten Ort."),
     ),
     "Spielzone" to listOf(
         F.Bool("zoneEnabled", "Spielzone (Kreis)"),
@@ -265,6 +282,143 @@ private fun FieldRow(f: F, values: SnapshotStateMap<String, Any>) {
         }
         is F.Num -> NumField(f.label, values, f.key, f.decimal)
         is F.Sel -> SelectField(f.label, f.options, values[f.key]?.toString() ?: f.options.first().first) { values[f.key] = it }
+        is F.Polygon -> PolygonField(f, values)
+        is F.Missions -> MissionsEditor(f, values)
+    }
+}
+
+@Composable
+private fun PolygonField(f: F.Polygon, values: SnapshotStateMap<String, Any>) {
+    val initial = remember(f.key) {
+        val points = values[f.key] as? org.json.JSONArray ?: org.json.JSONArray()
+        (0 until points.length()).mapNotNull { i ->
+            points.optJSONObject(i)?.let { "${it.optDouble("lat")}, ${it.optDouble("lng")}" }
+        }.joinToString("\n")
+    }
+    var text by remember(f.key) { mutableStateOf(initial) }
+    Column(Modifier.fillMaxWidth()) {
+        Text(f.label, style = MaterialTheme.typography.titleSmall)
+        OutlinedTextField(
+            text,
+            { input ->
+                text = input
+                val parsed = org.json.JSONArray()
+                var valid = true
+                input.lines().filter { it.isNotBlank() }.forEach { line ->
+                    val parts = line.split(",").map { it.trim().replace(',', '.') }
+                    val lat = parts.getOrNull(0)?.toDoubleOrNull()
+                    val lng = parts.getOrNull(1)?.toDoubleOrNull()
+                    if (parts.size != 2 || lat == null || lng == null || lat !in -90.0..90.0 || lng !in -180.0..180.0) valid = false
+                    else parsed.put(JSONObject().put("lat", lat).put("lng", lng))
+                }
+                values[f.key] = if (valid) parsed else org.json.JSONArray()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3,
+            label = { Text("Breitengrad, Längengrad – eine Ecke pro Zeile") },
+        )
+        f.hint?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+}
+
+private data class MissionLocationDraft(
+    val id: String?, val name: androidx.compose.runtime.MutableState<String>,
+    val lat: androidx.compose.runtime.MutableState<String>, val lng: androidx.compose.runtime.MutableState<String>,
+    val radius: androidx.compose.runtime.MutableState<String>,
+)
+private data class MissionDraft(
+    val id: String?, val enabled: androidx.compose.runtime.MutableState<Boolean>,
+    val title: androidx.compose.runtime.MutableState<String>, val description: androidx.compose.runtime.MutableState<String>,
+    val alarm: androidx.compose.runtime.MutableState<String>, val locations: androidx.compose.runtime.snapshots.SnapshotStateList<MissionLocationDraft>,
+)
+
+@Composable
+private fun MissionsEditor(f: F.Missions, values: SnapshotStateMap<String, Any>) {
+    val missions = remember(f.key) {
+        val source = values[f.key] as? org.json.JSONArray ?: org.json.JSONArray()
+        mutableStateListOf<MissionDraft>().apply {
+            for (i in 0 until source.length()) {
+                val item = source.optJSONObject(i) ?: continue
+                val locations = mutableStateListOf<MissionLocationDraft>()
+                val sites = item.optJSONArray("locations") ?: org.json.JSONArray()
+                for (j in 0 until sites.length()) {
+                    val site = sites.optJSONObject(j) ?: continue
+                    locations += MissionLocationDraft(site.optString("id").takeIf { it.isNotBlank() },
+                        mutableStateOf(site.optString("name")), mutableStateOf(site.opt("lat")?.toString() ?: ""),
+                        mutableStateOf(site.opt("lng")?.toString() ?: ""), mutableStateOf(site.optInt("radiusM", 75).toString()))
+                }
+                add(MissionDraft(item.optString("id").takeIf { it.isNotBlank() }, mutableStateOf(item.optBoolean("enabled", true)),
+                    mutableStateOf(item.optString("title")), mutableStateOf(item.optString("description")),
+                    mutableStateOf(item.optInt("alarmAfterMin").toString()), locations))
+            }
+        }
+    }
+    fun commit() {
+        values[f.key] = org.json.JSONArray().apply {
+            missions.filter { it.title.value.isNotBlank() }.forEach { mission ->
+                put(JSONObject().apply {
+                    mission.id?.let { put("id", it) }
+                    put("enabled", mission.enabled.value).put("title", mission.title.value)
+                        .put("description", mission.description.value)
+                        .put("alarmAfterMin", mission.alarm.value.toIntOrNull() ?: 0)
+                        .put("locations", org.json.JSONArray().apply {
+                            mission.locations.filter { it.name.value.isNotBlank() }.forEach { site ->
+                                val lat = site.lat.value.replace(',', '.').toDoubleOrNull()
+                                val lng = site.lng.value.replace(',', '.').toDoubleOrNull()
+                                if (lat != null && lng != null) put(JSONObject().apply {
+                                    site.id?.let { put("id", it) }
+                                    put("name", site.name.value).put("lat", lat).put("lng", lng)
+                                        .put("radiusM", site.radius.value.toIntOrNull() ?: 75)
+                                })
+                            }
+                        })
+                })
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(f.label, style = MaterialTheme.typography.titleSmall)
+        f.hint?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        missions.forEach { mission ->
+            var title by mission.title
+            var description by mission.description
+            var alarm by mission.alarm
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(mission.enabled.value, { mission.enabled.value = it; commit() })
+                        OutlinedTextField(title, { title = it.take(80); commit() }, label = { Text("Missionsname") }, modifier = Modifier.weight(1f), singleLine = true)
+                        TextButton(onClick = { missions.remove(mission); commit() }) { Text("Entfernen") }
+                    }
+                    OutlinedTextField(description, { description = it.take(500); commit() }, label = { Text("Aufgabe für Runner") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+                    OutlinedTextField(alarm, { alarm = it; commit() }, label = { Text("Alarm nach Minuten am Punkt (0 = aus)") }, modifier = Modifier.fillMaxWidth(), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                    Text("Mögliche Standorte", fontWeight = FontWeight.Bold)
+                    mission.locations.forEach { site ->
+                        var siteName by site.name
+                        var lat by site.lat
+                        var lng by site.lng
+                        var radius by site.radius
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedTextField(siteName, { siteName = it.take(80); commit() }, label = { Text("Standortname") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(lat, { lat = it; commit() }, label = { Text("Breitengrad") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                                OutlinedTextField(lng, { lng = it; commit() }, label = { Text("Längengrad") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                                OutlinedTextField(radius, { radius = it; commit() }, label = { Text("Radius m") }, modifier = Modifier.width(90.dp), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                            }
+                            TextButton(onClick = { mission.locations.remove(site); commit() }) { Text("Standort entfernen") }
+                        }
+                    }
+                    OutlinedButton(onClick = {
+                        mission.locations += MissionLocationDraft(null, mutableStateOf(""), mutableStateOf(""), mutableStateOf(""), mutableStateOf("75"))
+                        commit()
+                    }) { Text("➕ Standort hinzufügen") }
+                }
+            }
+        }
+        OutlinedButton(onClick = {
+            missions += MissionDraft(null, mutableStateOf(true), mutableStateOf(""), mutableStateOf(""), mutableStateOf("0"), mutableStateListOf())
+            commit()
+        }) { Text("➕ Mission hinzufügen") }
     }
 }
 
@@ -305,7 +459,7 @@ private data class CQ(
 )
 
 private fun cqFrom(o: JSONObject) = CQ(
-    o.optString("id").ifBlank { null }, o.optBoolean("enabled", true), o.optString("title"), o.optString("desc"), o.optString("icon", "⭐"),
+    o.optString("id").takeIf { it.isNotBlank() }, o.optBoolean("enabled", true), o.optString("title"), o.optString("desc"), o.optString("icon", "⭐"),
     o.optString("team", "any"), o.optString("kind", "photo"), o.optInt("minutes", 10).toString(), o.optInt("points", 50).toString(),
     o.optString("reward", "random"), o.opt("lat")?.toString() ?: "", o.opt("lng")?.toString() ?: "", o.optInt("radiusM", 40).toString(), o.optString("placeName"),
 )
