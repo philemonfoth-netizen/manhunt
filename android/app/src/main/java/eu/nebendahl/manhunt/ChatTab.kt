@@ -2,6 +2,8 @@ package eu.nebendahl.manhunt
 
 import android.Manifest
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
@@ -10,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,10 +49,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -110,22 +117,165 @@ private class VoiceRecorder(private val ctx: Context) {
 }
 
 @Composable
-fun ChatTab(st: GameState) {
+fun ChatTab(st: GameState, tokenOverride: String? = null) {
     var mode by rememberSaveable { mutableStateOf(if (st.settings.chatEnabled && st.self.role != "admin") "chat" else "news") }
     val ctx = LocalContext.current
     LaunchedEffect(mode) { if (mode == "chat" || mode == "all") Notif.clearChat(ctx) }
     Column(Modifier.fillMaxSize()) {
+        if (st.settings.hunterCallEnabled && st.game.status == "running" && (st.self.role == "hunter" || st.self.role == "admin")) {
+            HunterCallPanel(st, tokenOverride)
+        }
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (st.settings.chatEnabled) FilterChip(selected = mode == "chat", onClick = { mode = "chat" }, label = { Text("💬 Team") })
             if (st.settings.chatEnabled && st.settings.allChatEnabled) FilterChip(selected = mode == "all", onClick = { mode = "all" }, label = { Text("🌍 Alle") })
+            FilterChip(selected = mode == "private", onClick = { mode = "private" }, label = { Text("🔒 Privat") })
             FilterChip(selected = mode == "news", onClick = { mode = "news" }, label = { Text("📣 Meldungen") })
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 mode == "chat" && st.settings.chatEnabled -> TeamChat(st, "team")
                 mode == "all" && st.settings.chatEnabled && st.settings.allChatEnabled -> TeamChat(st, "all")
+                mode == "private" -> PrivateChat(st, tokenOverride)
                 else -> MessagesList(st)
             }
+        }
+    }
+}
+
+@Composable
+private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val token = tokenOverride ?: GameRepository.session.value?.token.orEmpty()
+    val call = remember(st.game.code, token, st.self.role) {
+        HunterCallSessions.get(context, st.game.code, token, st.self.role == "admin")
+    }
+    val admin = st.self.role == "admin"
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scope.launch { runCatching { call.join() }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
+        else Toast.makeText(context, "Für den Gruppenanruf wird Mikrofonzugriff benötigt.", Toast.LENGTH_LONG).show()
+    }
+    Card(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("📞 Hunter-Gruppenanruf", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                if (call.joined) {
+                    TextButton(onClick = { scope.launch { call.leave() } }) { Text("Verlassen") }
+                } else {
+                    Button(onClick = {
+                        if (admin || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            scope.launch { runCatching { call.join() }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
+                        } else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }) { Text(if (admin) "Zuhören" else "Beitreten") }
+                }
+            }
+            Text(
+                if (admin) "Du hörst zu. Dein Mikrofon wird nicht übertragen."
+                else "Hunter sprechen miteinander. Du kannst den Anruf jederzeit verlassen und später wieder beitreten.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            call.error?.let { Text("Anruf: $it", color = MaterialTheme.colorScheme.error) }
+            if (call.participants.value.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(call.participants.value, key = { it.id }) { participant ->
+                        val activeSpeaker = participant.id in call.speaking.value
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            CallAvatar(participant, activeSpeaker)
+                            Text(participant.name, style = MaterialTheme.typography.labelSmall)
+                            Text(if (participant.role == "admin") "Spielleitung" else "Hunter", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallAvatar(participant: CallParticipant, speaking: Boolean) {
+    val bitmap by produceState<Bitmap?>(null, participant.name, participant.avatar) {
+        value = if (participant.avatar == null) null else withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = Api.callAvatarBytes(participant.name)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+        }
+    }
+    Box(
+        Modifier.size(56.dp).clip(CircleShape)
+            .background(if (speaking) Color(0xFF16A34A) else MaterialTheme.colorScheme.surfaceVariant)
+            .padding(if (speaking) 3.dp else 0.dp)
+            .clip(CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(bitmap!!.asImageBitmap(), participant.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Text(participant.name.trim().firstOrNull()?.uppercase() ?: "?", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun PrivateChat(st: GameState, tokenOverride: String?) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedPlayer by rememberSaveable { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val isAdmin = st.self.role == "admin"
+    val target = if (isAdmin) selectedPlayer.takeIf { id -> st.players.any { it.id == id } } ?: st.players.firstOrNull()?.id.orEmpty() else st.self.id.orEmpty()
+    val messages = st.privateMessages.filter { it.playerId == target }
+    val listState = rememberLazyListState()
+    LaunchedEffect(target, messages.size) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1) }
+    fun send() {
+        val content = text.trim()
+        if (content.isEmpty() || target.isEmpty()) return
+        scope.launch {
+            busy = true
+            try {
+                if (tokenOverride != null) withContext(Dispatchers.IO) {
+                    Api.sendPrivateMessage(st.game.code, tokenOverride, content, if (isAdmin) target else null)
+                } else GameRepository.sendPrivateMessage(content)
+                text = ""
+            } catch (e: ApiException) { Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show() }
+            finally { busy = false }
+        }
+    }
+    Column(Modifier.fillMaxSize().imePadding()) {
+        if (isAdmin) {
+            LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(st.players, key = { it.id }) { p ->
+                    FilterChip(selected = target == p.id, onClick = { selectedPlayer = p.id }, label = { Text(p.name) })
+                }
+            }
+        } else {
+            Text("Nur du und die Spielleitung können diese Unterhaltung lesen.", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall)
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (messages.isEmpty()) item { Text("Noch keine privaten Nachrichten.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            items(messages, key = { it.id }) { message ->
+                val mine = message.senderRole == "admin"
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.widthIn(max = 300.dp),
+                    ) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text("${message.sender} · ${clock(message.ts)}", style = MaterialTheme.typography.labelSmall)
+                            Text(message.text)
+                        }
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                text, { text = it.take(1000) }, Modifier.weight(1f), placeholder = { Text("Private Nachricht …") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { send() }),
+            )
+            Button(onClick = { send() }, enabled = !busy && text.isNotBlank()) { Text("Senden") }
         }
     }
 }

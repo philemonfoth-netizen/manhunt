@@ -91,6 +91,7 @@
       { k: 'chatEnabled', t: 'bool', label: 'Team-Chat (jedes Team sieht nur seinen eigenen Chat)' },
       { k: 'allChatEnabled', t: 'bool', label: 'Zusätzlich ein Chat für alle (Zuschauer lesen nur mit)' },
       { k: 'voiceEnabled', t: 'bool', label: 'Sprachnachrichten im Team-Chat (wie ein Walkie-Talkie)' },
+      { k: 'hunterCallEnabled', t: 'bool', label: 'Hunter-Gruppenanruf (Hunter sprechen, Spielleitung hört nur zu)' },
       { k: 'spectatorsEnabled', t: 'bool', label: 'Zuschauer dürfen beitreten' },
       { k: 'spectatorDelaySec', t: 'num', label: 'Zuschauer sehen alles verzögert um (Sekunden)', hint: 'Damit Zuschauer den Spielern nichts Aktuelles verraten können.' },
     ] },
@@ -250,8 +251,9 @@
               lng: Number(values.zoneLng) || 10.45,
             };
             zoneMap = L.map(mapEl).setView([center.lat, center.lng], nested.zonePolygon.length ? 14 : 6);
-            const tiles = MH.mapTileConfig();
-            L.tileLayer(tiles.url, tiles.options).addTo(zoneMap);
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+              maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende',
+            }).addTo(zoneMap);
             zoneMap.on('click', (event) => {
               if (nested.zonePolygon.length >= 100) { toast('Ein Spielbereich kann höchstens 100 Eckpunkte haben.'); return; }
               nested.zonePolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng });

@@ -361,6 +361,14 @@ object GameRepository {
         withContext(Dispatchers.IO) { Api.sendChat(s.code, s.token, text, channel); runCatching { refresh(s) } }
     }
 
+    suspend fun sendPrivateMessage(text: String, playerId: String? = null) {
+        val s = session.value ?: throw ApiException(0, "Nicht im Spiel")
+        withContext(Dispatchers.IO) {
+            Api.sendPrivateMessage(s.code, s.token, text, playerId)
+            runCatching { refresh(s) }
+        }
+    }
+
     suspend fun sendVoice(audio: ByteArray, durSec: Int, channel: String = "team") {
         val s = session.value ?: return
         withContext(Dispatchers.IO) { Api.sendVoice(s.code, s.token, audio, durSec, channel); runCatching { refresh(s) } }

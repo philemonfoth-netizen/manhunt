@@ -77,6 +77,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.android.gms:play-services-location:21.3.0")
     implementation("org.osmdroid:osmdroid-android:6.1.20")
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
 
     testImplementation("junit:junit:4.13.2")
     // Echte org.json-Implementierung für JVM-Tests (android.jar enthält nur Stubs)

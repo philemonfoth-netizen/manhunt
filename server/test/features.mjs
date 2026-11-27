@@ -52,7 +52,7 @@ const A = {}; for (const n of ['Rita', 'Rolf', 'Hans', 'Zoe']) A[n] = await acco
 console.log('SQLite + Neustart');
 let g = await api('/api/admin/games', { token: T, body: { name: 'Feat', settings: {
   locationIntervalSec: 10, spectatorDelaySec: 60, questsEnabled: false, pickupsEnabled: false,
-  recordTrail: true,
+  recordTrail: true, hunterCallEnabled: true,
   zoneEnabled: true, zonePolygon: [{ lat: 52.4, lng: 13.3 }, { lat: 52.4, lng: 13.5 }, { lat: 52.6, lng: 13.4 }],
   abilities: { freeze: { start: 2, cooldownSec: 60 } },
 } } });
@@ -99,6 +99,39 @@ ok(marks.drawings.length === 1 && marks.drawings[0].id === allMark.id, 'Zuschaue
 marks = await api(`/api/g/${C}/state`, { token: T });
 ok(marks.drawings.length === 6, 'Spielleitung sieht Markierungen aller Sichtbarkeiten');
 await api(`/api/admin/games/${C}/start`, { token: T, body: {} });
+let privateMsg = await api(`/api/g/${C}/private-chat`, { token: R.token, body: { text: 'Bitte Rückruf' } });
+ok(privateMsg.http === 201, 'Spieler kann privat an die Spielleitung schreiben');
+let privateState = await api(`/api/g/${C}/state`, { token: T });
+ok(privateState.privateMessages.some((message) => message.playerId === R.id && message.text === 'Bitte Rückruf'), 'Spielleitung sieht private Spielernachricht');
+privateState = await api(`/api/g/${C}/state`, { token: R2.token });
+ok(!privateState.privateMessages.some((message) => message.playerId === R.id), 'Andere Spieler sehen private Nachrichten nicht');
+ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Ich melde mich' } })).http === 201, 'Spielleitung kann privat auf einen Spieler antworten');
+ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Unbefugt', senderRole: 'hunter' } })).http === 201
+  && (await api(`/api/g/${C}/state`, { token: T })).privateMessages.some((message) => message.text === 'Unbefugt' && message.senderRole === 'admin'), 'Server ignoriert vom Client vorgetäuschte Rollen und nutzt Admin-Absender');
+const callAdmin = await api(`/api/g/${C}/call`, { token: T });
+const callHunter = await api(`/api/g/${C}/call`, { token: H.token });
+ok(callAdmin.http === 200 && callAdmin.iceServers.some((server) => server.urls), 'Spielleitung kann dem Hunter-Anruf als Zuhörer mit ICE-Konfiguration beitreten');
+ok(callHunter.participants.some((member) => member.role === 'hunter') && callHunter.participants.some((member) => member.role === 'admin'), 'Hunter-Anruf zeigt Hunter und zuhörende Spielleitung');
+ok((await api(`/api/g/${C}/call`, { token: R.token })).http === 403, 'Runner dürfen dem Hunter-Anruf nicht beitreten');
+ok((await api(`/api/g/${C}/call/signal`, { method: 'POST', token: H.token, body: {
+  targetId: callAdmin.selfId, type: 'offer', data: { type: 'offer', sdp: 'test' },
+} })).http === 201, 'Hunter können WebRTC-Angebote an Call-Teilnehmer senden');
+const pendingCallSignal = await api(`/api/g/${C}/call`, { token: T });
+ok(pendingCallSignal.signals.some((signal) => signal.senderId === callHunter.selfId), 'Anrufteilnehmer erhalten Signalisierung');
+await api(`/api/g/${C}/call/signal`, { method: 'POST', token: T, body: {
+  targetId: callHunter.selfId, type: 'offer', data: { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n' },
+} });
+const adminOffer = await api(`/api/g/${C}/call`, { token: H.token });
+ok(adminOffer.signals.some((signal) => signal.senderId === callAdmin.selfId && /a=recvonly/.test(signal.data.sdp) && !/a=sendrecv/.test(signal.data.sdp)), 'Spielleitung kann technisch nur empfangen, nicht sprechen');
+await api(`/api/g/${C}/call/leave`, { method: 'POST', token: H.token });
+ok(!(await api(`/api/g/${C}/call`, { token: T })).participants.some((member) => member.id === callHunter.selfId), 'Teilnehmer kann den Anruf verlassen');
+await api(`/api/g/${C}/call/leave`, { method: 'POST', token: T });
+const zoneUpdate = await api(`/api/g/${C}/zone`, { method: 'PATCH', token: T, body: {
+  zonePolygon: [{ lat: 52.39, lng: 13.3 }, { lat: 52.4, lng: 13.5 }, { lat: 52.6, lng: 13.4 }],
+} });
+ok(zoneUpdate.ok && zoneUpdate.zonePolygon[0].lat === 52.39, 'Spielleitung kann das Spielfeld während des laufenden Spiels aktualisieren');
+ok((await api(`/api/g/${C}/zone`, { method: 'PATCH', token: H.token, body: { zonePolygon: [] } })).http === 403, 'Nur die Spielleitung darf das Live-Spielfeld anpassen');
+ok((await api(`/api/g/${C}/zone`, { method: 'PATCH', token: T, body: { zonePolygon: [{ lat: 52, lng: 13 }, { lat: 53, lng: 14 }] } })).http === 400, 'Ungültige Polygonanzahl wird beim Ändern der Live-Spielzone abgelehnt');
 await api(`/api/g/${C}/location`, { token: R.token, body: { lat: 52.5, lng: 13.4, acc: 6 } });
 await stop(); await start();
 let st = await api(`/api/g/${C}/state`, { token: R.token });
@@ -117,6 +150,9 @@ let r = await api(`/api/g/${C}/locations`, { token: R.token, body: { points: [
 ok(r.accepted === 2, `2 von 3 Punkten angenommen (zu alter verworfen): ${r.accepted}`);
 st = await api(`/api/g/${C}/state`, { token: T });
 ok(st.players.find((p) => p.name === 'Rita').trail.length === 3, 'Route enthält die nachgereichten Punkte');
+const speedState = await api(`/api/g/${C}/state`, { token: H.token });
+const speedRunner = speedState.players.find((p) => p.name === 'Rita');
+ok(speedRunner.loc.speedKmh > 0 && speedRunner.trail[2][3] > 0, 'Runner-Geschwindigkeit wird für Position und Wegpunkte berechnet');
 
 console.log('Abklingzeit und Freeze-Immunität');
 r = await api(`/api/g/${C}/ability`, { token: R.token, body: { key: 'freeze' } });
@@ -235,16 +271,18 @@ const cR = await api(`/api/g/${gc.code}/join`, { acc: A.Rita.token, body: { role
 const cH = await api(`/api/g/${gc.code}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
 const cS = await api(`/api/g/${gc.code}/join`, { acc: A.Zoe.token, body: { role: 'spectator' } });
 await api(`/api/admin/games/${gc.code}/start`, { token: T, body: {} });
+await api(`/api/g/${gc.code}/location`, { token: cR.token, body: { lat: 52.51, lng: 13.41, acc: 8 } });
 await api(`/api/g/${gc.code}/chat`, { token: cR.token, body: { text: 'nur Runner' } });
 await sleep(1600);
 r = await api(`/api/g/${gc.code}/chat`, { token: cR.token, body: { text: 'Hallo an alle', channel: 'all' } });
 ok(r.ok, 'Runner schreibt in den Chat für alle');
 sh = await api(`/api/g/${gc.code}/state`, { token: cH.token });
-ok(sh.chat.length === 1 && sh.chat[0].channel === 'all' && sh.chat[0].text === 'Hallo an alle', 'Hunter sieht nur die Nachricht an alle');
+ok(sh.chat.length === 1 && sh.chat[0].channel === 'all' && sh.chat[0].text === 'Hallo an alle'
+  && sh.chat[0].position?.lat === 52.51 && sh.chat[0].position?.lng === 13.41, 'Hunter sehen Nachricht samt Senderposition für Karte und Replay');
 st = await api(`/api/g/${gc.code}/state`, { token: cR.token });
-ok(st.chat.length === 2, 'Runner sieht Team- und Allgemein-Chat');
+ok(st.chat.length === 2 && st.chat.every((message) => message.position?.lat === 52.51), 'Runner sehen Chat und Positionen für Karten-Overlay und Replay');
 ss = await api(`/api/g/${gc.code}/state`, { token: cS.token });
-ok(ss.chat.length === 1, 'Zuschauer liest den Chat für alle mit');
+ok(ss.chat.length === 1 && ss.chat[0].position === null, 'Zuschauer liest den Chat mit, aber die Position bleibt bis zum Verzögerungsablauf verborgen');
 r = await api(`/api/g/${gc.code}/chat`, { token: cS.token, body: { text: 'Rita ist am Bahnhof!', channel: 'all' } });
 ok(r.http === 403, 'Zuschauer dürfen im Chat für alle nicht schreiben');
 

@@ -13,6 +13,10 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +70,7 @@ private const val C_CAUGHT = 0xFF888888.toInt()
 private const val C_ZONE = 0xFFF2BC0F.toInt()
 private const val C_QUEST = 0xFF9B6BFF.toInt()
 private const val C_LIVE = 0xFFFF3B30.toInt()
+private const val CHAT_MAP_DURATION_MS = 10_000L
 
 private fun mapTileSource(style: String) = when (style) {
     "topo" -> TileSourceFactory.OpenTopo
@@ -120,7 +125,9 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
 
     // Nur neu zeichnen, wenn sich Daten ändern (nicht jede Sekunde), sonst schließen sich offene Infofenster.
     // Veraltete Positionen werden über einen Minutentakt aktualisiert.
-    val minute = serverNow / 60_000
+    val serverOffset = remember(st.game.code) { serverNow - System.currentTimeMillis() }
+    val currentServerNow = System.currentTimeMillis() + serverOffset
+    val minute = currentServerNow / 60_000
     val avatarImages = remember(st.game.code) { mutableStateMapOf<String, Pair<Long, Bitmap>>() }
     val avatarVersions = st.players.map { it.id to it.avatar }
     LaunchedEffect(avatarVersions) {
@@ -145,7 +152,24 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
     // Wiederholung nach Spielende: null = normale Ansicht, sonst Zeitpunkt (Server-Zeit)
     var replayT by remember(st.game.code) { mutableStateOf<Long?>(null) }
     var playing by remember { mutableStateOf(false) }
-    LaunchedEffect(st, fix, minute, replayT, avatarSnapshot) { redraw(mapView, st, fix, serverNow, replayT, avatarSnapshot) }
+    var chatTick by remember(st.game.code) { mutableStateOf(0L) }
+    LaunchedEffect(st.chat, replayT, chatTick) {
+        if (replayT == null) {
+            val now = System.currentTimeMillis() + serverOffset
+            val nextExpiry = st.chat.asSequence()
+                .filter { it.position != null }
+                .map { it.ts + CHAT_MAP_DURATION_MS }
+                .filter { it > now }
+                .minOrNull()
+            if (nextExpiry != null) {
+                kotlinx.coroutines.delay((nextExpiry - now).coerceAtLeast(1))
+                chatTick++
+            }
+        }
+    }
+    LaunchedEffect(st, fix, minute, replayT, avatarSnapshot, chatTick) {
+        redraw(mapView, st, fix, currentServerNow, replayT, avatarSnapshot)
+    }
     LaunchedEffect(playing) {
         val start = st.game.startedAt ?: return@LaunchedEffect
         val end = st.game.endedAt ?: return@LaunchedEffect
@@ -306,6 +330,63 @@ private fun pin(ctx: Context, color: Int, label: String, big: Boolean, faded: Bo
     return BitmapDrawable(ctx.resources, bmp)
 }
 
+private fun chatBubbleIcon(ctx: Context, message: ChatMsg): Drawable {
+    val density = ctx.resources.displayMetrics.density
+    val width = (240 * density).roundToInt()
+    val padding = (10 * density).roundToInt()
+    val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        textSize = 12 * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        textSize = 13 * density
+    }
+    val title = message.name
+    val body = (if (message.voice != null) "🎙️ Sprachnachricht" else message.text).take(180)
+    val layout = StaticLayout.Builder.obtain(body, 0, body.length, bodyPaint, width - padding * 2)
+        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+        .setMaxLines(3)
+        .setEllipsize(TextUtils.TruncateAt.END)
+        .build()
+    val titleHeight = (18 * density).roundToInt()
+    val tail = (10 * density).roundToInt()
+    val height = padding * 2 + titleHeight + layout.height + tail
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val bg = when (message.team) {
+        "hunter" -> 0xFFFFE2DE.toInt()
+        "runner" -> 0xFFE0F3E6.toInt()
+        else -> Color.WHITE
+    }
+    val edge = when (message.team) {
+        "hunter" -> C_HUNTER
+        "runner" -> C_RUNNER
+        else -> Color.DKGRAY
+    }
+    val rect = RectF(2f, 2f, width - 2f, height - tail)
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg; style = Paint.Style.FILL }
+    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = edge; style = Paint.Style.STROKE; strokeWidth = 2 * density }
+    canvas.drawRoundRect(rect, 10 * density, 10 * density, fill)
+    canvas.drawRoundRect(rect, 10 * density, 10 * density, stroke)
+    val left = (width - 22 * density) / 2
+    val pointer = Path().apply {
+        moveTo(left, height - tail)
+        lineTo(left + 10 * density, height - tail)
+        lineTo(left + 5 * density, height - 2 * density)
+        close()
+    }
+    canvas.drawPath(pointer, fill)
+    canvas.drawPath(pointer, stroke)
+    canvas.drawText(title, padding.toFloat(), padding + titlePaint.textSize, titlePaint)
+    canvas.save()
+    canvas.translate(padding.toFloat(), (padding + titleHeight).toFloat())
+    layout.draw(canvas)
+    canvas.restore()
+    return BitmapDrawable(ctx.resources, bitmap)
+}
+
 /** Rundes Symbol mit Emoji (für Pickups und Quest-Ziele). */
 private fun emojiPin(ctx: Context, emoji: String, ring: Int): Drawable {
     val d = ctx.resources.displayMetrics.density
@@ -342,10 +423,13 @@ private fun redraw(
             val tr = p.trail.filter { it.ts <= replayT }
             p.copy(trail = tr, loc = tr.lastOrNull()?.let { Loc(it.lat, it.lng, 0.0, it.ts) })
         },
+        chat = st.chat.filter { message ->
+            message.position != null && message.ts <= replayT && message.ts + CHAT_MAP_DURATION_MS > replayT
+        },
         pickups = emptyList(),
         self = st.self.copy(quests = emptyList()),
     )
-    redrawState(m, shown, fix, serverNow, avatars)
+    redrawState(m, shown, fix, replayT ?: serverNow, avatars)
 }
 
 private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, avatars: Map<String, Pair<Long, Bitmap>>) {
@@ -432,19 +516,37 @@ private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, a
             if (p.outside) info += "außerhalb der Spielzone"
             info += "Stand: " + ago((if (isSelf && fix != null) System.currentTimeMillis() else serverNow) - l.ts)
             if (l.acc > 0) info += (if (fuzzed(p)) "ungenau, bis ±" else "Genauigkeit ±") + "${l.acc.roundToInt()} m"
+            val speedKmh = p.loc?.speedKmh?.takeIf { p.role == "runner" }
+            if (speedKmh != null) info += "Geschwindigkeit: ca. ${"%.1f".format(java.util.Locale.GERMANY, speedKmh)} km/h"
             snippet = info.joinToString("\n")
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             setInfoWindowAnchor(Marker.ANCHOR_CENTER, 0.3f)
             if (p.live != null) info += "📡 LIVE"
             if (p.frozen) info += "🧊 eingefroren"
             snippet = info.joinToString("\n")
-            val label = (if (isSelf) "Ich" else p.name) + (if (p.live != null) " 📡" else "") + (if (p.frozen) " 🧊" else "")
+            val label = (if (isSelf) "Ich" else p.name) +
+                (speedKmh?.let { " · ${"%.1f".format(java.util.Locale.GERMANY, it)} km/h" } ?: "") +
+                (if (p.live != null) " 📡" else "") + (if (p.frozen) " 🧊" else "")
             icon = pin(ctx, if (p.live != null && !isSelf) C_LIVE else colorOf(p), label, isSelf, stale, avatars[p.id]?.takeIf { it.first == p.avatar }?.second)
         }
     }
     // Eigener Marker zuletzt -> liegt oben
     markers.sortBy { it.id == st.self.id }
     m.overlays.addAll(markers)
+    for (message in st.chat) {
+        val position = st.players.firstOrNull { it.id == message.pid }?.loc ?: message.position ?: continue
+        if (serverNow < message.ts || serverNow >= message.ts + CHAT_MAP_DURATION_MS) continue
+        m.overlays.add(
+            Marker(m).apply {
+                id = "chat:${message.id}"
+                this.position = GeoPoint(position.lat, position.lng)
+                title = message.name
+                snippet = if (message.voice != null) "🎙️ Sprachnachricht" else message.text
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                icon = chatBubbleIcon(ctx, message)
+            },
+        )
+    }
     markers.firstOrNull { it.id == openId }?.showInfoWindow()
     m.invalidate()
 }

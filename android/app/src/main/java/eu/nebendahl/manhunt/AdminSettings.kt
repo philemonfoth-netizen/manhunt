@@ -127,6 +127,7 @@ private val GROUPS: List<Pair<String, List<F>>> = listOf(
         F.Bool("chatEnabled", "Team-Chat"),
         F.Bool("allChatEnabled", "Zusätzlich Chat für alle"),
         F.Bool("voiceEnabled", "Sprachnachrichten"),
+        F.Bool("hunterCallEnabled", "Hunter-Gruppenanruf (Spielleitung hört nur zu)"),
         F.Bool("spectatorsEnabled", "Zuschauer erlaubt"),
         F.Num("spectatorDelaySec", "Zuschauer-Verzögerung (Sekunden)"),
     ),

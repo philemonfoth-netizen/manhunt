@@ -299,7 +299,7 @@ private fun AdminGameScreen(account: Account, code: String, onBack: () -> Unit) 
                 2 -> AdminPhotos(g, account.token, canFeature = g.canFeature,
                     onFeature = { ph, caption -> act("feature", JSONObject().put("photoId", ph.id).put("caption", caption), "In der Galerie") },
                     onReject = { ph -> act("rejectphoto", JSONObject().put("photoId", ph.id), "Abgelehnt") })
-                else -> ChatTab(g)
+                else -> ChatTab(g, account.token)
             }
         }
     }

@@ -3,7 +3,7 @@ package eu.nebendahl.manhunt
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Loc(val lat: Double, val lng: Double, val acc: Double, val ts: Long)
+data class Loc(val lat: Double, val lng: Double, val acc: Double, val ts: Long, val speedKmh: Double? = null)
 data class TrailPt(val lat: Double, val lng: Double, val ts: Long)
 
 data class Player(
@@ -69,6 +69,7 @@ data class Settings(
     val chatEnabled: Boolean = true,
     val voiceEnabled: Boolean = true,
     val allChatEnabled: Boolean = false,
+    val hunterCallEnabled: Boolean = false,
     val spectatorDelaySec: Int = 120,
     val recordTrail: Boolean = false,
 )
@@ -102,7 +103,9 @@ data class ChatMsg(
     val id: String, val ts: Long, val pid: String, val name: String, val team: String, val text: String, val voice: VoiceRef?,
     /** team = nur das eigene Team, all = alle im Spiel */
     val channel: String = "team",
+    val position: Loc? = null,
 )
+data class PrivateMsg(val id: String, val playerId: String, val sender: String, val senderRole: String, val text: String, val ts: Long)
 data class Pickup(
     val id: String, val lat: Double, val lng: Double, val name: String, val until: Long,
     /** Versorgungsabwurf: mehrere Fähigkeiten, erst ab activeAt einsammelbar */
@@ -143,6 +146,7 @@ data class GameState(
     val effects: List<Effect> = emptyList(),
     val pickups: List<Pickup> = emptyList(),
     val chat: List<ChatMsg> = emptyList(),
+    val privateMessages: List<PrivateMsg> = emptyList(),
     /** Spielleitung darf Fotos in die Galerie übernehmen (nur Admins) */
     val canFeature: Boolean = false,
 )
@@ -471,7 +475,10 @@ fun parseState(j: JSONObject): GameState {
             role = p.getString("role"),
             caught = p.optBoolean("caught"),
             hidden = p.optBoolean("hidden"),
-            loc = lo?.let { Loc(it.getDouble("lat"), it.getDouble("lng"), it.optDouble("acc", 0.0), it.getLong("ts")) },
+            loc = lo?.let {
+                val speed = it.optDouble("speedKmh", Double.NaN).takeIf { value -> value.isFinite() }
+                Loc(it.getDouble("lat"), it.getDouble("lng"), it.optDouble("acc", 0.0), it.getLong("ts"), speed)
+            },
             trail = if (tr == null) emptyList() else List(tr.length()) { i ->
                 val a = tr.getJSONArray(i)
                 TrailPt(a.getDouble(0), a.getDouble(1), a.getLong(2))
@@ -522,6 +529,7 @@ fun parseState(j: JSONObject): GameState {
             supplyDropAbilities = s.optInt("supplyDropAbilities", 2),
             chatEnabled = s.optBoolean("chatEnabled", false),
             allChatEnabled = s.optBoolean("allChatEnabled", false),
+            hunterCallEnabled = s.optBoolean("hunterCallEnabled", false),
             voiceEnabled = s.optBoolean("voiceEnabled", false),
             spectatorDelaySec = s.optInt("spectatorDelaySec", 120),
             recordTrail = s.optBoolean("recordTrail", false),
@@ -561,10 +569,18 @@ fun parseState(j: JSONObject): GameState {
         } ?: emptyList(),
         chat = j.optJSONArray("chat")?.objects()?.map { c ->
             val v = c.optJSONObject("voice")
+            val position = c.optJSONObject("position")
             ChatMsg(
                 c.getString("id"), c.getLong("ts"), c.optString("pid"), c.optString("name"), c.optString("team"), c.optString("text"),
                 v?.let { VoiceRef(it.getString("id"), it.optInt("dur"), it.optString("type")) },
                 c.optString("channel", "team"),
+                position?.let { Loc(it.getDouble("lat"), it.getDouble("lng"), 0.0, c.getLong("ts")) },
+            )
+        } ?: emptyList(),
+        privateMessages = j.optJSONArray("privateMessages")?.objects()?.map { message ->
+            PrivateMsg(
+                message.getString("id"), message.getString("playerId"), message.optString("sender"),
+                message.optString("senderRole"), message.optString("text"), message.getLong("ts"),
             )
         } ?: emptyList(),
         pickups = j.optJSONArray("pickups")?.objects()?.map {

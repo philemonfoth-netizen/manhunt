@@ -238,6 +238,24 @@ object Api {
 
     fun voiceBytes(code: String, token: String, id: String): ByteArray = call(get("/api/g/$code/chat/voice/$id", token))
 
+    fun sendPrivateMessage(code: String, token: String, text: String, playerId: String? = null) {
+        val body = JSONObject().put("text", text)
+        if (playerId != null) body.put("playerId", playerId)
+        json(post("/api/g/$code/private-chat", token, body))
+    }
+
+    fun callPoll(code: String, token: String): JSONObject = json(get("/api/g/$code/call", token))
+    fun callSignal(code: String, token: String, targetId: String, type: String, data: JSONObject) {
+        json(post("/api/g/$code/call/signal", token, JSONObject().put("targetId", targetId).put("type", type).put("data", data)))
+    }
+    fun callLeave(code: String, token: String) {
+        json(post("/api/g/$code/call/leave", token, JSONObject()))
+    }
+    fun callAvatarBytes(username: String): ByteArray {
+        val encoded = URLEncoder.encode(username, Charsets.UTF_8.name()).replace("+", "%20")
+        return call(get("/api/avatar/$encoded"))
+    }
+
     /* ---------------- Spielleitung (mit dem Token eines Admin-Accounts) ---------------- */
 
     fun adminGames(adminToken: String): AdminList = parseAdminList(json(get("/api/admin/games", adminToken)))

@@ -25,6 +25,15 @@
     const a = Math.sin(((lat2 - lat1) * r) / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(((lng2 - lng1) * r) / 2) ** 2;
     return 2 * R * Math.asin(Math.sqrt(a));
   }
+  function estimateSpeedKmh(previous, current) {
+    if (!previous || !current) return null;
+    const elapsed = current.ts - previous.ts;
+    if (elapsed < 1000 || elapsed > 300000) return null;
+    const uncertainty = ((previous.acc || 0) + (current.acc || 0)) / 2;
+    const distance = Math.max(0, haversine(previous.lat, previous.lng, current.lat, current.lng) - uncertainty);
+    const speed = distance / elapsed * 3600;
+    return speed <= 40 ? Math.round(speed * 10) / 10 : null;
+  }
   function isInsideZone(lat, lng) {
     const points = S.settings.zonePolygon || [];
     if (points.length < 3) return haversine(lat, lng, S.settings.zoneLat, S.settings.zoneLng) <= S.settings.zoneRadiusM;
@@ -118,9 +127,12 @@
   let S = null, offset = 0;
   const nowMs = () => Date.now() + offset;
   let map, didFit = false;
-  const layers = { markers: new Map(), trails: new Map(), circles: new Map(), drawings: [], self: null, selfAcc: null, zone: null, zoneKind: null, extras: [] };
-  let lastFix = null, watchId = null, tracking = false, geoErr = '', wakeLock = null, nextSendAt = 0, sending = false;
+  const layers = { markers: new Map(), trails: new Map(), trailPoints: new Map(), circles: new Map(), chatBubbles: new Map(), drawings: [], self: null, selfAcc: null, zone: null, zoneKind: null, extras: [] };
+  let lastFix = null, lastFixSpeedKmh = null, watchId = null, tracking = false, geoErr = '', wakeLock = null, nextSendAt = 0, sending = false;
   let activeDrawType = null, drawingSig = '', movingDrawingId = null;
+  let zoneEditing = false, zoneDraft = [], zonePreviewLayer = null;
+  const CHAT_MAP_DURATION_MS = 10000;
+  let replayActive = false;
   const pendingTrail = [];
   let previewDrawing = null, freehandPoints = [], freehandPointerId = null;
   let uploading = false, localLastPhoto = 0;
@@ -159,7 +171,9 @@
 
   /* --- Standort --- */
   function onFix(pos) {
-    lastFix = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy || 0, ts: Date.now() };
+    const fix = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy || 0, ts: Date.now() };
+    lastFixSpeedKmh = estimateSpeedKmh(lastFix, fix);
+    lastFix = fix;
     if (S?.settings.recordTrail && shouldShare() && lastFix.acc <= 500
       && (!pendingTrail.length || haversine(pendingTrail[pendingTrail.length - 1].lat, pendingTrail[pendingTrail.length - 1].lng, lastFix.lat, lastFix.lng) >= 5)) {
       pendingTrail.push(lastFix);
@@ -221,6 +235,10 @@
   /* ---------------------------------------------------------------- */
   function initMap() {
     map = L.map('map', { zoomControl: true }).setView([51.16, 10.45], 6);
+    const mapControls = $('.mapbtns');
+    L.DomEvent.disableScrollPropagation(mapControls);
+    mapControls.addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
+    mapControls.addEventListener('touchmove', (event) => event.preventDefault(), { passive: false });
     const initialTiles = mapTileConfig();
     let activeTileLayer = L.tileLayer(initialTiles.url, initialTiles.options).addTo(map);
     const mapStyle = $('#mapStyle');
@@ -241,6 +259,12 @@
     if (me().role === 'hunter' || me().role === 'admin') initDrawingControls();
     map.on('click', (event) => {
       if (event.originalEvent?.target.closest?.('.maptools')) return;
+      if (zoneEditing) {
+        if (zoneDraft.length >= 100) { toast('Ein Spielfeld kann höchstens 100 Eckpunkte haben.'); return; }
+        zoneDraft.push({ lat: event.latlng.lat, lng: event.latlng.lng });
+        drawZoneDraft();
+        return;
+      }
       if (movingDrawingId) {
         const drawing = (S.drawings || []).find((item) => item.id === movingDrawingId);
         movingDrawingId = null;
@@ -300,6 +324,72 @@
     mapEl.addEventListener('pointerup', (event) => stopFreehand(event, true));
     mapEl.addEventListener('pointercancel', (event) => stopFreehand(event, false));
   }
+  function drawZoneDraft() {
+    if (!zonePreviewLayer) zonePreviewLayer = L.layerGroup().addTo(map);
+    zonePreviewLayer.clearLayers();
+    const points = zoneDraft.map((point) => [point.lat, point.lng]);
+    if (points.length > 1) {
+      const shape = points.length >= 3
+        ? L.polygon(points, { color: '#f2bc0f', weight: 4, dashArray: '8 6', fillOpacity: 0.12 })
+        : L.polyline(points, { color: '#f2bc0f', weight: 4, dashArray: '8 6' });
+      zonePreviewLayer.addLayer(shape);
+    }
+    for (const point of points) zonePreviewLayer.addLayer(L.circleMarker(point, {
+      radius: 6, color: '#14201a', weight: 2, fillColor: '#f2bc0f', fillOpacity: 1,
+    }));
+    $('#zoneDrawingStatus').textContent = `${zoneDraft.length} Eckpunkte. Mindestens 3 Punkte zum Speichern.`;
+    $('#saveZoneBtn').disabled = zoneDraft.length < 3;
+  }
+  function initZoneDrawingControls() {
+    const editButton = h('button', { class: 'btn small light', type: 'button', text: 'Spielfeld anpassen', onclick: () => {
+      tools.hidden = false;
+      editButton.hidden = true;
+      zoneEditing = true; zoneDraft = []; activeDrawType = null; movingDrawingId = null;
+      map.getContainer().style.cursor = 'crosshair';
+      drawZoneDraft();
+      $('#zoneDrawingStatus').textContent = 'Klicke mindestens drei neue Eckpunkte auf der Karte.';
+    } });
+    const undo = h('button', { class: 'btn small light', type: 'button', onclick: () => {
+      if (!zoneEditing || !zoneDraft.length) return;
+      zoneDraft.pop(); drawZoneDraft();
+    } }, 'Letzten Punkt entfernen');
+    const saveZone = h('button', { id: 'saveZoneBtn', class: 'btn small light', type: 'button', disabled: true, onclick: async () => {
+      if (!zoneEditing || zoneDraft.length < 3) return;
+      saveZone.disabled = true;
+      zoneEditing = false;
+      $('#zoneDrawingStatus').textContent = 'Spielfeld wird gespeichert …';
+      try {
+        await api(`/api/g/${CODE}/zone`, {
+          method: 'PATCH', token: TOKEN, body: { zonePolygon: zoneDraft },
+        });
+        zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null;
+        map.getContainer().style.cursor = '';
+        tools.hidden = true; editButton.hidden = false;
+        $('#zoneDrawingStatus').textContent = 'Spielfeld gespeichert.';
+        refresh();
+      } catch (error) {
+        zoneEditing = true;
+        $('#zoneDrawingStatus').textContent = error.message;
+        saveZone.disabled = false;
+      }
+    } }, 'Spielfeld speichern');
+    const cancel = h('button', { class: 'btn small light', type: 'button', onclick: () => {
+      zoneEditing = false; zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null;
+      map.getContainer().style.cursor = '';
+      tools.hidden = true; editButton.hidden = false;
+      $('#zoneDrawingStatus').textContent = '';
+    } }, 'Abbrechen');
+    const tools = h('div', { class: 'maptools zone-tools', hidden: true },
+      h('strong', {}, 'Spielfeld anpassen'),
+      h('span', { class: 'small' }, 'Klicke neue Eckpunkte. Mindestens 3 Punkte ersetzen das bisherige Polygon.'),
+      h('div', { class: 'row' }, undo),
+      h('div', { class: 'row' }, saveZone, cancel),
+      h('span', { id: 'zoneDrawingStatus', class: 'small' }));
+    L.DomEvent.disableClickPropagation(tools);
+    L.DomEvent.disableScrollPropagation(tools);
+    $('.mapbtns').append(editButton);
+    $('.mapbtns').append(tools);
+  }
   function initDrawingControls() {
     const type = h('select', { id: 'drawingType', 'aria-label': 'Form der Kartenmarkierung' },
       h('option', { value: 'point' }, 'Punkt'),
@@ -340,12 +430,21 @@
     type.addEventListener('change', () => { size.disabled = !['circle', 'square'].includes(type.value); });
     size.disabled = !['circle', 'square'].includes(type.value);
     $('.mapbtns').append(tools);
+    if (me().role === 'admin') initZoneDrawingControls();
   }
-  function pinIcon(cls, name, avatar = null) {
+  function pinIcon(cls, name, avatar = null, speedKmh = null) {
     const el = h('div', { class: `pin ${cls}${avatar ? ' has-avatar' : ''}` },
       avatar ? h('img', { class: 'pin-avatar', src: `/api/avatar/${encodeURIComponent(name)}?v=${encodeURIComponent(avatar)}`, alt: '' }) : null,
+      speedKmh == null ? null : h('div', { class: 'speed', text: `${speedKmh.toFixed(1)} km/h` }),
       h('div', { class: 'dot' }), h('div', { class: 'nm', text: name }));
     return L.divIcon({ className: '', html: el.outerHTML, iconSize: [0, 0] });
+  }
+  function trailTooltip(player, point) {
+    const speed = point[3];
+    return h('div', {},
+      h('strong', {}, player.name),
+      h('div', {}, `Zeit: ${new Date(point[2]).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`),
+      speed == null ? h('div', {}, 'Geschwindigkeit: nicht verfügbar') : h('div', {}, `Geschwindigkeit: ca. ${speed.toFixed(1)} km/h`));
   }
   function popupFor(pid) {
     const p = S && S.players.find((x) => x.id === pid);
@@ -353,7 +452,31 @@
     return h('div', {},
       h('strong', {}, p.name), ` (${roleName(p.role)})`, p.caught ? h('div', {}, 'gefangen') : null,
       h('div', {}, `Stand: ${ago(nowMs() - p.loc.ts)}`), p.loc.acc ? h('div', {}, `Genauigkeit ca. ${Math.round(p.loc.acc)} m`) : null,
+      p.role === 'runner' && p.loc.speedKmh != null ? h('div', {}, `Geschwindigkeit: ca. ${p.loc.speedKmh.toFixed(1)} km/h`) : null,
       p.outside ? h('div', {}, 'außerhalb der Spielzone') : null);
+  }
+  function chatBubbleMarker(message, position = message.position) {
+    const bubble = h('div', { class: `map-chat-bubble ${message.team || 'runner'}` },
+      h('strong', {}, message.name),
+      h('span', {}, message.voice ? '🎙️ Sprachnachricht' : message.text));
+    const icon = L.divIcon({ className: 'map-chat-icon', html: bubble, iconSize: [220, 112], iconAnchor: [110, 112] });
+    return L.marker([position.lat, position.lng], { icon, keyboard: false, zIndexOffset: 1000 });
+  }
+  function updateChatBubbles() {
+    if (!map || !S || replayActive) return;
+    const current = (S.chat || []).filter((message) =>
+      message.position && nowMs() >= message.ts && nowMs() < message.ts + CHAT_MAP_DURATION_MS);
+    const wanted = new Set(current.map((message) => message.id));
+    for (const [id, marker] of layers.chatBubbles) {
+      if (!wanted.has(id)) { marker.remove(); layers.chatBubbles.delete(id); }
+    }
+    for (const message of current) {
+      const currentLoc = S.players.find((player) => player.id === message.pid)?.loc;
+      const position = currentLoc || message.position;
+      const marker = layers.chatBubbles.get(message.id);
+      if (marker) marker.setLatLng([position.lat, position.lng]);
+      else layers.chatBubbles.set(message.id, chatBubbleMarker(message, position).addTo(map));
+    }
   }
   function updateMap() {
     const s = S.settings, seen = new Set();
@@ -363,28 +486,42 @@
       seen.add(p.id);
       const stale = S.game.status === 'running' && nowMs() - p.loc.ts > s.locationIntervalSec * 2500 + 30000;
       const cls = `${p.role}${p.caught ? ' caught' : ''}${stale ? ' stale' : ''}${p.outside ? ' outside' : ''}`;
-      const key = `${cls}|${p.name}|${p.avatar || ''}`;
+      const speed = p.role === 'runner' && Number.isFinite(p.loc.speedKmh) ? p.loc.speedKmh : null;
+      const key = `${cls}|${p.name}|${p.avatar || ''}|${speed == null ? '' : speed.toFixed(1)}`;
       let mk = layers.markers.get(p.id);
       if (!mk) {
-        mk = L.marker([p.loc.lat, p.loc.lng], { icon: pinIcon(cls, p.name, p.avatar), keyboard: false }).addTo(map);
+        mk = L.marker([p.loc.lat, p.loc.lng], { icon: pinIcon(cls, p.name, p.avatar, speed), keyboard: false }).addTo(map);
         mk._pid = p.id; mk._key = key; mk.bindPopup(() => popupFor(mk._pid));
         layers.markers.set(p.id, mk);
       } else {
         mk.setLatLng([p.loc.lat, p.loc.lng]);
-        if (mk._key !== key) { mk.setIcon(pinIcon(cls, p.name, p.avatar)); mk._key = key; }
+        if (mk._key !== key) { mk.setIcon(pinIcon(cls, p.name, p.avatar, speed)); mk._key = key; }
       }
       const color = p.role === 'runner' ? '#0f8a4a' : '#c7301f';
-      const pts = p.trail.map((t) => [t[0], t[1]]);
+      const trail = p.trail || [];
+      const pts = trail.map((t) => [t[0], t[1]]);
       let tr = layers.trails.get(p.id);
       if (pts.length > 1) { if (!tr) { tr = L.polyline(pts, { color, weight: 3, opacity: 0.7 }).addTo(map); layers.trails.set(p.id, tr); } else tr.setLatLngs(pts); }
       else if (tr) { tr.remove(); layers.trails.delete(p.id); }
+      let trailPointLayer = layers.trailPoints.get(p.id);
+      if (p.role === 'runner' && trail.length) {
+        const trailKey = trail.map((point) => point.join(',')).join(';');
+        if (!trailPointLayer || trailPointLayer._trailKey !== trailKey) {
+          trailPointLayer?.remove();
+          trailPointLayer = L.layerGroup(trail.map((point) => L.circleMarker([point[0], point[1]], {
+            radius: 7, stroke: false, fill: true, fillOpacity: 0.01, interactive: true,
+          }).bindTooltip(trailTooltip(p, point), { direction: 'top', sticky: true }))).addTo(map);
+          trailPointLayer._trailKey = trailKey;
+          layers.trailPoints.set(p.id, trailPointLayer);
+        }
+      } else if (trailPointLayer) { trailPointLayer.remove(); layers.trailPoints.delete(p.id); }
       const fuzzed = s.fuzzMeters > 0 && me().role === 'hunter' && p.role === 'runner' && S.game.status !== 'ended';
       let ci = layers.circles.get(p.id);
       if (fuzzed) { if (!ci) { ci = L.circle([p.loc.lat, p.loc.lng], { radius: s.fuzzMeters, color, weight: 1, fillOpacity: 0.1 }).addTo(map); layers.circles.set(p.id, ci); } else { ci.setLatLng([p.loc.lat, p.loc.lng]); ci.setRadius(s.fuzzMeters); } }
       else if (ci) { ci.remove(); layers.circles.delete(p.id); }
     }
     for (const [id, mk] of layers.markers) if (!seen.has(id)) { mk.remove(); layers.markers.delete(id); }
-    for (const coll of [layers.trails, layers.circles]) for (const [id, l] of coll) if (!seen.has(id)) { l.remove(); coll.delete(id); }
+    for (const coll of [layers.trails, layers.trailPoints, layers.circles]) for (const [id, l] of coll) if (!seen.has(id)) { l.remove(); coll.delete(id); }
 
     const polygonZone = s.zonePolygon && s.zonePolygon.length >= 3;
     const zoneKind = polygonZone ? 'polygon' : 'circle';
@@ -413,6 +550,7 @@
       layers.extras.push(L.marker([q.target.lat, q.target.lng], { icon }).addTo(map).bindPopup(h('div', {}, `Quest: ${d.title || ''} – ${q.target.name}`)),
         L.circle([q.target.lat, q.target.lng], { radius: q.target.radiusM, color: '#2a62d9', weight: 2, dashArray: '6 6', fillOpacity: 0.05 }).addTo(map));
     }
+    updateChatBubbles();
     if (!didFit) fitAll(true);
   }
   function updateDrawings() {
@@ -507,15 +645,16 @@
     if (!map || !lastFix) return;
     const ll = [lastFix.lat, lastFix.lng];
     const own = S.players.find((p) => p.id === me().id);
-    const key = `me|${own?.name || 'Ich'}|${own?.avatar || ''}`;
+    const speed = own?.role === 'runner' ? lastFixSpeedKmh ?? own.loc?.speedKmh ?? null : null;
+    const key = `me|${own?.name || 'Ich'}|${own?.avatar || ''}|${speed == null ? '' : speed.toFixed(1)}`;
     if (!layers.self) {
-      layers.self = L.marker(ll, { icon: pinIcon('me', 'Ich', own?.avatar), keyboard: false, zIndexOffset: 1000 }).addTo(map);
+      layers.self = L.marker(ll, { icon: pinIcon('me', 'Ich', own?.avatar, speed), keyboard: false, zIndexOffset: 1000 }).addTo(map);
       layers.self._key = key;
       layers.selfAcc = L.circle(ll, { radius: lastFix.acc, color: '#2a62d9', weight: 1, fillOpacity: 0.08 }).addTo(map);
       if (!didFit) fitAll(true);
     } else {
       layers.self.setLatLng(ll); layers.selfAcc.setLatLng(ll); layers.selfAcc.setRadius(lastFix.acc);
-      if (layers.self._key !== key) { layers.self.setIcon(pinIcon('me', 'Ich', own?.avatar)); layers.self._key = key; }
+      if (layers.self._key !== key) { layers.self.setIcon(pinIcon('me', 'Ich', own?.avatar, speed)); layers.self._key = key; }
     }
   }
   function fitAll(auto) {
@@ -729,9 +868,225 @@
     catch (e) { toast(e.message); }
   }
   /* ---------------- Team-Chat mit Sprachnachrichten ---------------- */
-  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team';
+  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team', privateChatOpen = false, privatePlayerId = '';
+  let callJoined = false, callSelfId = '', callParticipants = [], callPeers = new Map(), callLocalStream = null;
+  let callPollBusy = false, callAudioContext = null, callSpeaking = new Set(), callIceServers = [{ urls: 'stun:stun.l.google.com:19302' }], callUiSignature = '', callPlaybackWarning = false, callPollWarning = '';
+  function playCallAudio(audio) {
+    audio.play().catch(() => {
+      if (callPlaybackWarning) return;
+      callPlaybackWarning = true;
+      toast('Der Browser blockiert die Anruf-Audioausgabe. Tippe auf die Seite und prüfe die Audio-Berechtigung.');
+    });
+  }
+  function callCard() {
+    if (!S.settings.hunterCallEnabled || S.game.status !== 'running' || !['hunter', 'admin'].includes(me().role)) return null;
+    const participants = callParticipants.map((participant) => h('div', {
+      class: `call-user${callSpeaking.has(participant.id) ? ' speaking' : ''}`,
+      'data-call-id': participant.id,
+    },
+    participant.avatar ? h('img', { src: `/api/avatar/${encodeURIComponent(participant.name)}?v=${encodeURIComponent(participant.avatar)}`, alt: '' })
+      : h('span', { class: 'call-initial' }, participant.name.trim().charAt(0).toUpperCase() || '?'),
+    h('span', {}, participant.name), h('small', {}, participant.role === 'admin' ? 'Spielleitung · hört zu' : 'Hunter')));
+    const controls = callJoined
+      ? h('button', { class: 'btn danger', onclick: leaveCall }, 'Anruf verlassen')
+      : h('button', { class: 'btn', onclick: joinCall }, 'Anruf beitreten');
+    return h('section', { id: 'hunter-call', class: 'card hunter-call' },
+      h('h3', {}, '📞 Hunter-Gruppenanruf'),
+      h('p', { class: 'small muted' }, 'Hunter können sprechen. Die Spielleitung hört zu, ihr Mikrofon bleibt ausgeschaltet.'),
+      controls,
+      participants.length ? h('div', { class: 'call-users' }, participants) : h('p', { class: 'small muted' }, callJoined ? 'Warte auf weitere Teilnehmer …' : 'Noch niemand im Anruf.'),
+      ...[...callPeers.entries()].map(([id, peer]) => peer.audio ? h('audio', { autoplay: true, playsinline: true, 'data-call-audio': id }) : null));
+  }
+  function updateCallCard() {
+    const old = $('#hunter-call');
+    const next = callCard();
+    const signature = next ? `${callJoined}|${callParticipants.map((participant) => `${participant.id}:${participant.name}:${participant.avatar || ''}`).join('|')}` : '';
+    if (old && !next) { old.remove(); callUiSignature = ''; }
+    else if (next && (!old || signature !== callUiSignature)) {
+      if (old) old.replaceWith(next);
+      else $('#tab-chat')?.prepend(next);
+      callUiSignature = signature;
+    }
+    for (const [id, peer] of callPeers) {
+      if (!peer.audio) continue;
+      const audio = $(`[data-call-audio="${CSS.escape(id)}"]`);
+      if (audio && audio.srcObject !== peer.audio) {
+        audio.srcObject = peer.audio;
+        playCallAudio(audio);
+      }
+    }
+  }
+  function signalCall(targetId, type, data) {
+    return api(`/api/g/${CODE}/call/signal`, {
+      method: 'POST', token: TOKEN, body: { targetId, type, data },
+    });
+  }
+  function makeCallPeer(remote) {
+    if (callPeers.has(remote.id)) return callPeers.get(remote.id);
+    const pc = new RTCPeerConnection({ iceServers: callIceServers });
+    const peer = { pc, audio: null, pendingCandidates: [] };
+    callPeers.set(remote.id, peer);
+    if (callLocalStream) callLocalStream.getAudioTracks().forEach((track) => pc.addTrack(track, callLocalStream));
+    else pc.addTransceiver('audio', { direction: 'recvonly' });
+    pc.onicecandidate = (event) => {
+      if (event.candidate) signalCall(remote.id, 'candidate', event.candidate.toJSON()).catch((error) => toast(error.message));
+    };
+    pc.ontrack = (event) => {
+      peer.audio = event.streams[0] || new MediaStream([event.track]);
+      const audio = $(`[data-call-audio="${CSS.escape(remote.id)}"]`);
+      if (audio) {
+        audio.srcObject = peer.audio;
+        playCallAudio(audio);
+      }
+      trackSpeaker(remote.id, peer.audio);
+    };
+    pc.onconnectionstatechange = () => {
+      if (['failed', 'closed'].includes(pc.connectionState)) closeCallPeer(remote.id);
+    };
+    return peer;
+  }
+  function trackSpeaker(id, stream) {
+    try {
+      callAudioContext ||= new AudioContext();
+      const analyser = callAudioContext.createAnalyser();
+      analyser.fftSize = 512;
+      callAudioContext.createMediaStreamSource(stream).connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const watch = () => {
+        if (!callJoined || !callPeers.has(id)) return;
+        analyser.getByteTimeDomainData(data);
+        let energy = 0;
+        for (const value of data) energy += (value - 128) ** 2;
+        const speaking = Math.sqrt(energy / data.length) > 8;
+        if (speaking !== callSpeaking.has(id)) {
+          if (speaking) callSpeaking.add(id); else callSpeaking.delete(id);
+          document.querySelectorAll('.call-user').forEach((tile) => tile.classList.toggle('speaking', callSpeaking.has(tile.dataset.callId)));
+        }
+        requestAnimationFrame(watch);
+      };
+      watch();
+    } catch { /* Audio level indication is optional; audio playback continues. */ }
+  }
+  function closeCallPeer(id) {
+    const peer = callPeers.get(id);
+    if (!peer) return;
+    peer.pc.ontrack = null;
+    peer.pc.close();
+    callPeers.delete(id); callSpeaking.delete(id);
+  }
+  async function handleCallSignal(signal, participants) {
+    const remote = participants.find((participant) => participant.id === signal.senderId);
+    if (!remote || !callJoined) return;
+    const { pc, pendingCandidates } = makeCallPeer(remote);
+    if (signal.type === 'offer') {
+      await pc.setRemoteDescription(signal.data);
+      for (const candidate of pendingCandidates.splice(0)) await pc.addIceCandidate(candidate);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await signalCall(remote.id, 'answer', pc.localDescription.toJSON());
+    } else if (signal.type === 'answer') {
+      if (pc.signalingState !== 'have-local-offer') return;
+      await pc.setRemoteDescription(signal.data);
+      for (const candidate of pendingCandidates.splice(0)) await pc.addIceCandidate(candidate);
+    } else if (signal.type === 'candidate') {
+      if (pc.remoteDescription) await pc.addIceCandidate(signal.data);
+      else pendingCandidates.push(signal.data);
+    }
+  }
+  async function pollCall() {
+    if (!callJoined || callPollBusy) return;
+    callPollBusy = true;
+    try {
+      const result = await api(`/api/g/${CODE}/call`, { token: TOKEN });
+      callSelfId = result.selfId;
+      callParticipants = result.participants;
+      if (Array.isArray(result.iceServers) && result.iceServers.length) callIceServers = result.iceServers;
+      const present = new Set(callParticipants.map((participant) => participant.id));
+      for (const id of callPeers.keys()) if (!present.has(id)) closeCallPeer(id);
+      for (const participant of callParticipants) {
+        if (participant.id !== callSelfId && callSelfId < participant.id && !callPeers.has(participant.id)) {
+          const peer = makeCallPeer(participant);
+          const offer = await peer.pc.createOffer();
+          await peer.pc.setLocalDescription(offer);
+          await signalCall(participant.id, 'offer', peer.pc.localDescription.toJSON());
+        }
+      }
+      for (const signal of result.signals) await handleCallSignal(signal, callParticipants);
+      callPollWarning = '';
+      updateCallCard();
+    } catch (error) {
+      if (callPollWarning !== error.message) toast(`Anruf: ${error.message}`);
+      callPollWarning = error.message;
+      if (error.status && error.status < 500) await leaveCall(false);
+    } finally { callPollBusy = false; }
+  }
+  async function joinCall() {
+    try {
+      if (me().role === 'hunter') callLocalStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      callJoined = true; callParticipants = [];
+      updateCallCard();
+      await pollCall();
+      callPollTimer = setInterval(pollCall, 1800);
+    } catch (error) {
+      callLocalStream?.getTracks().forEach((track) => track.stop());
+      callLocalStream = null; callJoined = false;
+      toast(`Anruf konnte nicht gestartet werden: ${error.message}`);
+      updateCallCard();
+    }
+  }
+  let callPollTimer = null;
+  async function leaveCall(notifyServer = true) {
+    callJoined = false;
+    if (callPollTimer) clearInterval(callPollTimer);
+    callPollTimer = null;
+    for (const id of callPeers.keys()) closeCallPeer(id);
+    callLocalStream?.getTracks().forEach((track) => track.stop());
+    callLocalStream = null; callParticipants = []; callSpeaking.clear();
+    callPlaybackWarning = false; callPollWarning = '';
+    callAudioContext?.close(); callAudioContext = null;
+    if (notifyServer && callSelfId) await api(`/api/g/${CODE}/call/leave`, { method: 'POST', token: TOKEN, body: {} }).catch((error) => toast(error.message));
+    callSelfId = '';
+    callUiSignature = '';
+    updateCallCard();
+  }
+  function renderPrivateChat() {
+    const el = $('#tab-chat'); if (!el || !S) return;
+    const isAdmin = me().role === 'admin';
+    const players = S.players || [];
+    if (isAdmin && !players.some((p) => p.id === privatePlayerId)) privatePlayerId = players[0]?.id || '';
+    const target = isAdmin ? privatePlayerId : me().id;
+    const list = (S.privateMessages || []).filter((msg) => msg.playerId === target);
+    const input = h('input', { type: 'text', maxlength: '1000', placeholder: 'Private Nachricht an die Spielleitung …' });
+    const send = async () => {
+      const text = input.value.trim(); if (!text || !target) return;
+      try {
+        await api(`/api/g/${CODE}/private-chat`, { method: 'POST', token: TOKEN, body: { text, ...(isAdmin ? { playerId: target } : {}) } });
+        input.value = ''; refresh();
+      } catch (e) { toast(e.message); }
+    };
+    input.addEventListener('keydown', (event) => { if (event.key === 'Enter') send(); });
+    const items = list.map((msg) => h('li', { class: msg.senderRole === 'admin' ? 'mine' : '' },
+      h('div', { class: 'who' }, `${msg.sender} · ${clock(msg.ts)}`), h('div', {}, msg.text)));
+    el.replaceChildren(...[callCard(), card('',
+      h('div', { class: 'tabs chattabs' }, [
+        h('button', { 'aria-selected': 'true' }, '🔒 Privat zur Spielleitung'),
+        h('button', { onclick: () => { privateChatOpen = false; renderChat(true); } }, '💬 Zurück zum Team-Chat'),
+      ]),
+      isAdmin ? h('label', { class: 'stack small' }, 'Spieler auswählen', (() => {
+        const select = h('select', {
+          onchange: (event) => { privatePlayerId = event.target.value; renderPrivateChat(); },
+        }, players.map((player) => h('option', { value: player.id }, `${player.name} (${player.role === 'hunter' ? 'Hunter' : player.role === 'runner' ? 'Runner' : 'Zuschauer'})`)));
+        select.value = target;
+        return select;
+      })()) : null,
+      h('h3', {}, isAdmin ? `🔒 Privater Chat · ${players.find((p) => p.id === target)?.name || 'Spieler'}` : '🔒 Privater Chat mit der Spielleitung'),
+      items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, 'Noch keine privaten Nachrichten.'),
+      h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden')))].filter(Boolean));
+    updateCallCard();
+  }
   function renderChat(force) {
     const el = $('#tab-chat'); if (!el || !S) return;
+    if (privateChatOpen) { renderPrivateChat(); return; }
     const allOn = S.settings.allChatEnabled && S.settings.chatEnabled;
     if (!allOn) chatChannel = 'team';
     const list = (S.chat || []).filter((c) => me().role === 'admin' || (c.channel || 'team') === chatChannel);
@@ -750,8 +1105,10 @@
     };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
     const canWrite = me().role !== 'admin' && S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator');
-    const switcher = allOn && me().role !== 'admin' ? h('div', { class: 'tabs chattabs' }, [['team', '👥 Team'], ['all', '🌍 Alle']].map(([v, l]) =>
-      h('button', { 'aria-selected': String(chatChannel === v), onclick: () => { chatChannel = v; renderChat(true); } }, l))) : null;
+    const switcher = h('div', { class: 'tabs chattabs' },
+      ...(allOn && me().role !== 'admin' ? [['team', '👥 Team'], ['all', '🌍 Alle']].map(([v, l]) =>
+        h('button', { 'aria-selected': String(chatChannel === v), onclick: () => { chatChannel = v; renderChat(true); } }, l)) : []),
+      h('button', { onclick: () => { privateChatOpen = true; renderPrivateChat(); } }, '🔒 Privat zur Spielleitung'));
     const rec = h('button', { class: 'btn rec', title: 'Gedrückt halten zum Sprechen' }, '🎙️');
     const startRec = async (e) => {
       e.preventDefault();
@@ -780,12 +1137,13 @@
     rec.addEventListener('pointerdown', startRec);
     rec.addEventListener('pointerup', stopRec);
     rec.addEventListener('pointerleave', stopRec);
-    el.replaceChildren(card('',
+    el.replaceChildren(...[callCard(), card('',
       switcher,
       h('h3', {}, chatChannel === 'all' ? '🌍 Chat für alle' : `💬 Team-Chat (${team})`),
       items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, chatChannel === 'all' ? 'Noch keine Nachrichten. Hier lesen alle mit – auch das andere Team!' : 'Noch keine Nachrichten. Nur dein Team kann mitlesen.'),
       chatChannel === 'all' && me().role === 'spectator' ? h('p', { class: 'small muted' }, 'Als Zuschauer liest du hier nur mit.') : null,
-      canWrite ? h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden'), S.settings.voiceEnabled ? rec : null) : null));
+      canWrite ? h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden'), S.settings.voiceEnabled ? rec : null) : null)].filter(Boolean));
+    updateCallCard();
   }
 
   /* ---------------- Freunde einladen ---------------- */
@@ -827,21 +1185,32 @@
         const last = pts[pts.length - 1];
         replayLayers.push(L.circleMarker([last[0], last[1]], { radius: 7, color: '#14201a', weight: 2, fillColor: color, fillOpacity: 1 }).bindTooltip(p.name, { permanent: true, direction: 'top' }).addTo(map));
       }
+      for (const message of S.chat || []) {
+        if (!message.position || message.ts > t || message.ts + CHAT_MAP_DURATION_MS <= t) continue;
+        const replayPosition = S.players.flatMap((player) => {
+          const point = (player.trail || []).filter((entry) => entry[2] <= t).at(-1);
+          return player.id === message.pid && point ? [{ lat: point[0], lng: point[1] }] : [];
+        })[0] || message.position;
+        replayLayers.push(chatBubbleMarker(message, replayPosition).addTo(map));
+      }
     };
     const stopPlay = () => { if (replayTimer) clearInterval(replayTimer); replayTimer = null; };
-    slider.addEventListener('input', () => { stopPlay(); hideLive(true); draw(Number(slider.value)); });
+    slider.addEventListener('input', () => { stopPlay(); replayActive = true; hideLive(true); draw(Number(slider.value)); });
     const play = h('button', { class: 'btn', onclick: () => {
-      stopPlay(); hideLive(true);
+      stopPlay(); replayActive = true; hideLive(true);
       let t = g.startedAt;
       const step = Math.max(1000, (g.endedAt - g.startedAt) / 300); // ca. 30 Sekunden Abspieldauer
       replayTimer = setInterval(() => { t = Math.min(g.endedAt, t + step); slider.value = String(t); draw(t); if (t >= g.endedAt) stopPlay(); }, 100);
     } }, '▶️ Abspielen');
-    const back = h('button', { class: 'btn light', onclick: () => { stopPlay(); for (const l of replayLayers) l.remove(); replayLayers = []; hideLive(false); } }, 'Live-Ansicht');
+    const back = h('button', { class: 'btn light', onclick: () => {
+      stopPlay(); for (const l of replayLayers) l.remove(); replayLayers = [];
+      replayActive = false; hideLive(false); updateChatBubbles();
+    } }, 'Live-Ansicht');
     return card('stack', h('h3', {}, '🎬 Wiederholung'), h('p', { class: 'small muted' }, 'Spiel das ganze Spiel noch einmal auf der Karte ab.'),
       h('div', { class: 'replay' }, slider, h('div', { class: 'row between' }, lbl, h('div', { class: 'row' }, play, back))));
   }
   function hideLive(hide) {
-    for (const coll of [layers.markers, layers.trails, layers.circles]) for (const l of coll.values()) { if (hide) l.remove(); else l.addTo(map); }
+    for (const coll of [layers.markers, layers.trails, layers.trailPoints, layers.circles, layers.chatBubbles]) for (const l of coll.values()) { if (hide) l.remove(); else l.addTo(map); }
   }
 
   function renderFreeze() {
@@ -977,7 +1346,7 @@
   }
   function tick() {
     if (!S) return;
-    updateClocks(); updateGps(); updateDistance(); checkPhotoAlarm(); updateBanner(); renderFreeze();
+    updateClocks(); updateGps(); updateDistance(); updateChatBubbles(); checkPhotoAlarm(); updateBanner(); renderFreeze();
     if (!releaseHandled && S.game.status === 'running' && S.game.releaseAt && nowMs() >= S.game.releaseAt) { releaseHandled = true; refresh(); }
     maybeSend();
   }

@@ -109,6 +109,7 @@ const DEFAULTS = {
   chatEnabled: true,             // Team-Chat
   allChatEnabled: true,          // zusätzlich ein Chat für alle (Runner, Hunter, Zuschauer lesen mit)
   voiceEnabled: true,            // Sprachnachrichten im Team-Chat
+  hunterCallEnabled: false,      // Live-Gruppenanruf für Hunter, Spielleitung hört nur zu
   spectatorsEnabled: true,       // Zuschauer dürfen beitreten
   spectatorDelaySec: 120,        // Zuschauer sehen Positionen so viel später (damit sie nichts verraten)
   autoEndWhenAllCaught: true,    // Spiel endet, wenn alle Runner gefangen sind
@@ -249,7 +250,8 @@ db.accounts ||= {}; db.gallery ||= []; db.reports ||= [];
 // Ältere Spielstände auf das aktuelle Format bringen
 for (const g of Object.values(db.games)) {
   g.settings = sanitizeSettings(g.settings, g.settings || DEFAULTS);
-  g.effects ||= []; g.pickups ||= []; g.photos ||= []; g.messages ||= []; g.locations ||= []; g.chat ||= [];
+  g.effects ||= []; g.pickups ||= []; g.photos ||= []; g.messages ||= []; g.locations ||= []; g.chat ||= []; g.privateMessages ||= [];
+  g.callParticipants ||= {}; g.callSignals ||= [];
   g.cohosts ||= []; g.banned ||= [];
   for (const p of Object.values(g.players)) { migratePlayer(p); p.gameCode = g.code; }
   g.drawings ||= [];
@@ -620,7 +622,7 @@ function newGame(name, settings, owner = null) {
     code, name, status: 'lobby', createdAt: Date.now(), startedAt: null, endedAt: null,
     ownerId: owner ? owner.id : null, ownerName: owner ? owner.username : null, cohosts: [], banned: [], place: null,
     settings: sanitizeSettings(settings), players: {}, locations: [], photos: [], messages: [],
-    effects: [], pickups: [], nextPickupAt: 0, chat: [], _byPid: new Map(),
+    effects: [], pickups: [], nextPickupAt: 0, chat: [], privateMessages: [], callParticipants: {}, callSignals: [], _byPid: new Map(),
   };
   save();
   return db.games[code];
@@ -744,7 +746,9 @@ function chatGate(pl) {
 }
 /** channel: 'team' (nur das eigene Team) oder 'all' (alle im Spiel) */
 function pushChat(g, pl, msg, channel = 'team') {
-  g.chat.push({ id: rid(4), ts: Date.now(), pid: pl.id, name: pl.name, team: pl.role, channel, text: msg.text || '', voice: msg.voice || null });
+  const ts = Date.now();
+  const position = pl.lastLoc ? { lat: pl.lastLoc.lat, lng: pl.lastLoc.lng } : null;
+  g.chat.push({ id: rid(4), ts, pid: pl.id, name: pl.name, team: pl.role, channel, text: msg.text || '', voice: msg.voice || null, position });
   if (g.chat.length > 300) {
     for (const c of g.chat.splice(0, g.chat.length - 300)) if (c.voice) fs.unlink(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`), () => {});
   }
@@ -1399,6 +1403,15 @@ function buildState(g, auth) {
     }
     return t.role === 'runner' ? s.runnersVisibleToRunners : s.huntersVisibleToRunners;
   };
+  const speedKmh = (previous, current) => {
+    if (!previous || !current) return null;
+    const elapsed = current.ts - previous.ts;
+    if (elapsed < 1000 || elapsed > 300000) return null;
+    const uncertainty = ((previous.acc || 0) + (current.acc || 0)) / 2;
+    const distance = Math.max(0, haversine(previous.lat, previous.lng, current.lat, current.lng) - uncertainty);
+    const speed = distance / elapsed * 3600;
+    return speed <= 40 ? Math.round(speed * 10) / 10 : null;
+  };
 
   const photosBy = {}; for (const ph of g.photos) (photosBy[ph.pid] ||= []).push(ph);
 
@@ -1418,12 +1431,21 @@ function buildState(g, auth) {
       if (decoy) {
         loc = { lat: decoy.data.lat, lng: decoy.data.lng, acc: Math.max(20, s.fuzzMeters), ts: last.ts };
       } else {
-        const [la, ln] = conv(last);
-        loc = { lat: la, lng: ln, acc: fuzzM > 0 ? Math.max(last.acc, fuzzM) : last.acc, ts: last.ts };
         const tracked = hunterView && hasEffect(g, 'tracker', t.id, now);
+        const visiblePoint = (point) => {
+          const [lat, lng] = tracked ? [point.lat, point.lng] : conv(point);
+          return { lat, lng, acc: point.acc, ts: point.ts };
+        };
+        const [la, ln] = conv(last);
+        loc = {
+          lat: la, lng: ln, acc: fuzzM > 0 ? Math.max(last.acc, fuzzM) : last.acc, ts: last.ts,
+          ...(t.role === 'runner' && pts.length > 1 ? { speedKmh: speedKmh(visiblePoint(pts[pts.length - 2]), visiblePoint(last)) } : {}),
+        };
         if (s.showTrail || s.recordTrail || ended || tracked || overview) {
-          trail = (tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300)).map((l) => {
-            const [a, b] = tracked ? [l.lat, l.lng] : conv(l); return [a, b, l.ts];
+          const trailPoints = (tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300)).map(visiblePoint);
+          trail = trailPoints.map((point, index) => {
+            const previous = index > 0 ? trailPoints[index - 1] : null;
+            return [point.lat, point.lng, point.ts, t.role === 'runner' ? speedKmh(previous, point) : null];
           });
         }
       }
@@ -1483,7 +1505,23 @@ function buildState(g, auth) {
   const chatTeam = isAdmin ? null : viewerRole;
   const chat = (s.chatEnabled || isAdmin ? g.chat : [])
     .filter((c) => isAdmin || (c.channel === 'all' ? s.allChatEnabled : c.team === chatTeam))
-    .slice(-120).map(({ id, ts, pid, name, team, channel, text, voice }) => ({ id, ts, pid, name, team, channel: channel || 'team', text, voice: voice || null }));
+    .slice(ended ? -300 : -120).map(({ id, ts, pid, name, team, channel, text, voice, position }) => {
+      let visiblePosition = visibleIds.has(pid) && position && (!spectatorCut || ts <= spectatorCut) ? position : null;
+      const sender = g.players[pid];
+      if (visiblePosition && !ended && viewerRole === 'hunter' && team === 'runner' && sender?.role === 'runner') {
+        const isLive = !!liveReason(g, sender, now);
+        const isTracked = hasEffect(g, 'tracker', sender.id, now);
+        const fuzzM = s.fuzzMeters + (hasEffect(g, 'fog', sender.id, now) ? 400 : 0);
+        if (!isLive && !isTracked && fuzzM > 0) {
+          const [lat, lng] = fuzzPoint(`${pid}:${ts}`, position.lat, position.lng, fuzzM);
+          visiblePosition = { lat, lng };
+        }
+      }
+      return { id, ts, pid, name, team, channel: channel || 'team', text, voice: voice || null, position: visiblePosition };
+    });
+  const privateMessages = (g.privateMessages || [])
+    .filter((message) => isAdmin || message.playerId === viewer.id)
+    .slice(-200);
   const gallerySet = new Set(db.gallery.map((x) => x.photoId));
   return {
     now,
@@ -1509,6 +1547,7 @@ function buildState(g, auth) {
     messages: g.messages.filter((m) => isAdmin || m.kind !== 'cheat').slice(-40),
     effects,
     chat,
+    privateMessages,
     pickups: g.status === 'running' ? g.pickups.filter((p) => !p.takenBy && p.until > now).map(({ id, lat, lng, name, kind, until, drop, activeAt }) => ({
       id, lat, lng, name, kind, until, drop: !!drop, activeAt: activeAt || null,
     })) : [],
@@ -2359,6 +2398,110 @@ async function handleGame(req, res, url, code, rest) {
 
   if (rest === 'state' && m === 'GET') return sendJSON(res, 200, buildState(g, auth));
   if (rest === 'events' && m === 'GET') return openSSE(req, res, g);
+  if (rest === 'zone' && m === 'PATCH') {
+    if (!auth.admin) throw new HttpError(403, 'Nur die Spielleitung darf das Spielfeld anpassen');
+    const b = await readJSON(req);
+    if (!Array.isArray(b.zonePolygon) || b.zonePolygon.length === 1 || b.zonePolygon.length === 2 || b.zonePolygon.length > 100) {
+      throw new HttpError(400, 'Das Spielfeld braucht entweder keine Polygonpunkte oder 3 bis 100 Eckpunkte');
+    }
+    g.settings.zonePolygon = b.zonePolygon.map((point) => {
+      if (!point || typeof point !== 'object' || Array.isArray(point)) throw new HttpError(400, 'Ungültiger Spielfeld-Eckpunkt');
+      const lat = Number(point.lat), lng = Number(point.lng);
+      if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) {
+        throw new HttpError(400, 'Ungültiger Spielfeld-Eckpunkt');
+      }
+      return { lat, lng };
+    });
+    if (g.settings.zonePolygon.length >= 3) g.settings.zoneEnabled = true;
+    save(); notify(g.code);
+    return sendJSON(res, 200, {
+      ok: true, zoneEnabled: g.settings.zoneEnabled, zonePolygon: g.settings.zonePolygon,
+    });
+  }
+  if (rest === 'private-chat' && m === 'POST') {
+    const b = await readJSON(req);
+    const text = cleanText(b.text, 1000);
+    if (!text) throw new HttpError(400, 'Nachricht fehlt');
+    let playerId, sender;
+    if (auth.admin) {
+      playerId = String(b.playerId || '');
+      sender = auth.mgr.name || 'Spielleitung';
+      if (!g.players[playerId]) throw new HttpError(404, 'Spieler nicht gefunden');
+    } else {
+      playerId = auth.player.id;
+      sender = auth.player.name;
+    }
+    g.privateMessages ||= [];
+    g.privateMessages.push({
+      id: rid(6), playerId, senderId: auth.admin ? null : playerId,
+      sender, senderRole: auth.admin ? 'admin' : auth.player.role, text, ts: Date.now(),
+    });
+    if (g.privateMessages.length > 2000) g.privateMessages.splice(0, g.privateMessages.length - 2000);
+    save(); notify(g.code);
+    return sendJSON(res, 201, { ok: true });
+  }
+  if (rest === 'call' && m === 'GET') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Der Hunter-Gruppenanruf ist nicht verfügbar');
+    if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen am Anruf teilnehmen');
+    g.callParticipants ||= {};
+    g.callSignals ||= [];
+    const now = Date.now(), selfId = auth.admin ? `admin:${auth.mgr.id}` : auth.player.id;
+    for (const [id, participant] of Object.entries(g.callParticipants)) {
+      if (participant.expiresAt <= now || (!auth.admin && participant.role !== 'admin' && !g.players[id])) delete g.callParticipants[id];
+    }
+    g.callSignals = g.callSignals.filter((signal) => signal.expiresAt > now);
+    const self = auth.admin ? { name: auth.mgr.name || 'Spielleitung', avatar: null } : {
+      name: auth.player.name,
+      avatar: (auth.player.accountId && db.accounts[auth.player.accountId]?.avatar) || null,
+    };
+    g.callParticipants[selfId] = {
+      id: selfId, name: self.name, avatar: self.avatar, role: auth.admin ? 'admin' : 'hunter', expiresAt: now + 15000,
+    };
+    const signals = g.callSignals.filter((signal) => signal.targetId === selfId);
+    const signalIds = new Set(signals.map((signal) => signal.id));
+    g.callSignals = g.callSignals.filter((signal) => !signalIds.has(signal.id));
+    return sendJSON(res, 200, {
+      selfId, participants: Object.values(g.callParticipants).map(({ id, name, avatar, role }) => ({ id, name, avatar, role })),
+      signals, iceServers: WEBRTC_ICE_SERVERS,
+    });
+  }
+  if (rest === 'call/leave' && m === 'POST') {
+    const selfId = auth.admin ? `admin:${auth.mgr.id}` : auth.player.id;
+    if (g.callParticipants) delete g.callParticipants[selfId];
+    if (g.callSignals) g.callSignals = g.callSignals.filter((signal) => signal.senderId !== selfId && signal.targetId !== selfId);
+    return sendJSON(res, 200, { ok: true });
+  }
+  if (rest === 'call/signal' && m === 'POST') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Der Hunter-Gruppenanruf ist nicht verfügbar');
+    if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen am Anruf teilnehmen');
+    const b = await readJSON(req);
+    const selfId = auth.admin ? `admin:${auth.mgr.id}` : auth.player.id;
+    const targetId = String(b.targetId || '');
+    if (!['offer', 'answer', 'candidate'].includes(b.type) || !targetId || targetId === selfId || !g.callParticipants?.[selfId] || !g.callParticipants?.[targetId]) {
+      throw new HttpError(400, 'Ungültiges Anruf-Signal oder Teilnehmer nicht mehr verbunden');
+    }
+    if (b.data == null || JSON.stringify(b.data).length > 100000) throw new HttpError(400, 'Ungültige Signalisierungsdaten');
+    let data = b.data;
+    if (auth.admin && ['offer', 'answer'].includes(b.type)) {
+      if (typeof b.data.sdp !== 'string') throw new HttpError(400, 'Ungültige Anrufbeschreibung');
+      let inAudio = false;
+      data = { ...b.data, sdp: b.data.sdp.split(/\r?\n/).flatMap((line) => {
+        if (line.startsWith('m=')) {
+          inAudio = line.startsWith('m=audio ');
+          return inAudio ? [line, 'a=recvonly'] : line;
+        }
+        if (inAudio && /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line)) return [];
+        return line;
+      }).join('\r\n') };
+    }
+    g.callSignals ||= [];
+    g.callSignals.push({
+      id: rid(6), senderId: selfId, targetId, type: b.type, data, expiresAt: Date.now() + 30000,
+    });
+    if (g.callSignals.length > 300) g.callSignals.splice(0, g.callSignals.length - 300);
+    notify(g.code);
+    return sendJSON(res, 201, { ok: true });
+  }
   if (rest === 'drawings' && m === 'POST') {
     if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen einzeichnen');
     const b = await readJSON(req);
@@ -2718,6 +2861,16 @@ const CSP = [
 // (SHA-256, mehrere mit Komma getrennt) in ANDROID_CERT_SHA256 steht.
 const ANDROID_PACKAGE = process.env.ANDROID_PACKAGE || 'eu.nebendahl.manhunt';
 const ANDROID_CERTS = String(process.env.ANDROID_CERT_SHA256 || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+let WEBRTC_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+if (process.env.WEBRTC_ICE_SERVERS) {
+  try {
+    const configured = JSON.parse(process.env.WEBRTC_ICE_SERVERS);
+    if (!Array.isArray(configured) || !configured.length) throw new Error('must be a non-empty JSON array');
+    WEBRTC_ICE_SERVERS = configured;
+  } catch (error) {
+    throw new Error(`Invalid WEBRTC_ICE_SERVERS: ${error.message}`);
+  }
+}
 
 async function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Methode nicht erlaubt');
