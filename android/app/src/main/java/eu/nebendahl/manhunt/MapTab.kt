@@ -2,10 +2,14 @@ package eu.nebendahl.manhunt
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.Path
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
@@ -29,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,6 +45,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
@@ -48,6 +54,9 @@ import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private const val C_RUNNER = 0xFF2E9E5B.toInt()
@@ -58,6 +67,16 @@ private const val C_ZONE = 0xFFF2BC0F.toInt()
 private const val C_QUEST = 0xFF9B6BFF.toInt()
 private const val C_LIVE = 0xFFFF3B30.toInt()
 
+private fun mapTileSource(style: String) = when (style) {
+    "topo" -> TileSourceFactory.OpenTopo
+    "satellite" -> XYTileSource(
+        "Esri World Imagery", 0, 19, 256, "",
+        arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/"),
+        "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+    )
+    else -> TileSourceFactory.MAPNIK
+}
+
 /** Ein Spieler, auf den die Karte springen soll (vom Spieler-Tab aus). */
 data class MapFocus(val playerId: String? = null, val point: Pair<Double, Double>? = null, val nonce: Long = System.nanoTime())
 
@@ -65,12 +84,13 @@ data class MapFocus(val playerId: String? = null, val point: Pair<Double, Double
 fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean = true, onFocusHandled: () -> Unit) {
     val ctx = LocalContext.current
     val owner = LocalLifecycleOwner.current
+    val mapStyle by AppSettings.mapStyle.collectAsState()
     val liveFix by GameRepository.myFix.collectAsState()
     // Im Archiv (vergangenes Spiel) nicht die aktuelle GPS-Position einblenden
     val fix = if (useMyGps) liveFix else null
     val mapView = remember {
         MapView(ctx).apply {
-            setTileSource(if (AppSettings.mapStyle.value == "topo") TileSourceFactory.OpenTopo else TileSourceFactory.MAPNIK)
+            setTileSource(mapTileSource(mapStyle))
             setMultiTouchControls(true)
             isTilesScaledToDpi = true
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
@@ -80,6 +100,7 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
             controller.setCenter(GeoPoint(51.1, 10.4))
         }
     }
+    LaunchedEffect(mapStyle) { mapView.setTileSource(mapTileSource(mapStyle)) }
     DisposableEffect(owner) {
         val obs = LifecycleEventObserver { _, e ->
             when (e) {
@@ -100,10 +121,31 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
     // Nur neu zeichnen, wenn sich Daten ändern (nicht jede Sekunde), sonst schließen sich offene Infofenster.
     // Veraltete Positionen werden über einen Minutentakt aktualisiert.
     val minute = serverNow / 60_000
+    val avatarImages = remember(st.game.code) { mutableStateMapOf<String, Pair<Long, Bitmap>>() }
+    val avatarVersions = st.players.map { it.id to it.avatar }
+    LaunchedEffect(avatarVersions) {
+        for (p in st.players) {
+            val version = p.avatar
+            if (version == null) {
+                avatarImages.remove(p.id)
+            } else if (avatarImages[p.id]?.first != version) {
+                launch {
+                    val bitmap = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bytes = Api.bytes(Api.avatarUrl(p.name, version))
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }.getOrNull()
+                    }
+                    if (bitmap != null) avatarImages[p.id] = version to bitmap
+                }
+            }
+        }
+    }
+    val avatarSnapshot = avatarImages.toMap()
     // Wiederholung nach Spielende: null = normale Ansicht, sonst Zeitpunkt (Server-Zeit)
     var replayT by remember(st.game.code) { mutableStateOf<Long?>(null) }
     var playing by remember { mutableStateOf(false) }
-    LaunchedEffect(st, fix, minute, replayT) { redraw(mapView, st, fix, serverNow, replayT) }
+    LaunchedEffect(st, fix, minute, replayT, avatarSnapshot) { redraw(mapView, st, fix, serverNow, replayT, avatarSnapshot) }
     LaunchedEffect(playing) {
         val start = st.game.startedAt ?: return@LaunchedEffect
         val end = st.game.endedAt ?: return@LaunchedEffect
@@ -220,7 +262,7 @@ internal fun nearestRunnerText(st: GameState, fix: Loc?, serverNow: Long): Strin
 }
 
 /** Punkt mit Namensschild darunter. */
-private fun pin(ctx: Context, color: Int, label: String, big: Boolean, faded: Boolean): Drawable {
+private fun pin(ctx: Context, color: Int, label: String, big: Boolean, faded: Boolean, avatar: Bitmap? = null): Drawable {
     val d = ctx.resources.displayMetrics.density
     val r = (if (big) 11 else 9) * d
     val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -244,7 +286,16 @@ private fun pin(ctx: Context, color: Int, label: String, big: Boolean, faded: Bo
     val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2.5f * d; this.alpha = alpha
     }
-    c.drawCircle(cx, cy, r, fill)
+    if (avatar == null) c.drawCircle(cx, cy, r, fill) else {
+        val path = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+        val save = c.save()
+        c.clipPath(path)
+        val side = minOf(avatar.width, avatar.height)
+        val left = (avatar.width - side) / 2
+        val top = (avatar.height - side) / 2
+        c.drawBitmap(avatar, Rect(left, top, left + side, top + side), RectF(cx - r, cy - r, cx + r, cy + r), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        c.restoreToCount(save)
+    }
     c.drawCircle(cx, cy, r, stroke)
     if (label.isNotEmpty()) {
         val top = cy + r + 3 * d
@@ -280,7 +331,10 @@ private fun circle(m: MapView, center: GeoPoint, radius: Double, color: Int, fil
         infoWindow = null
     }
 
-private fun redraw(m: MapView, st: GameState, fix0: Loc?, serverNow: Long, replayT: Long? = null) {
+private fun redraw(
+    m: MapView, st: GameState, fix0: Loc?, serverNow: Long, replayT: Long? = null,
+    avatars: Map<String, Pair<Long, Bitmap>> = emptyMap(),
+) {
     // In der Wiederholung: nur die Route bis zum gewählten Zeitpunkt, Position = letzter Punkt davor
     val fix = if (replayT != null) null else fix0
     val shown = if (replayT == null) st else st.copy(
@@ -291,10 +345,10 @@ private fun redraw(m: MapView, st: GameState, fix0: Loc?, serverNow: Long, repla
         pickups = emptyList(),
         self = st.self.copy(quests = emptyList()),
     )
-    redrawState(m, shown, fix, serverNow)
+    redrawState(m, shown, fix, serverNow, avatars)
 }
 
-private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long) {
+private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, avatars: Map<String, Pair<Long, Bitmap>>) {
     val ctx = m.context
     val openId = m.overlays.filterIsInstance<Marker>().firstOrNull { it.isInfoWindowShown }?.id
     m.overlays.forEach { if (it is Marker) it.closeInfoWindow() }
@@ -385,7 +439,7 @@ private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long) {
             if (p.frozen) info += "🧊 eingefroren"
             snippet = info.joinToString("\n")
             val label = (if (isSelf) "Ich" else p.name) + (if (p.live != null) " 📡" else "") + (if (p.frozen) " 🧊" else "")
-            icon = pin(ctx, if (p.live != null && !isSelf) C_LIVE else colorOf(p), label, isSelf, stale)
+            icon = pin(ctx, if (p.live != null && !isSelf) C_LIVE else colorOf(p), label, isSelf, stale, avatars[p.id]?.takeIf { it.first == p.avatar }?.second)
         }
     }
     // Eigener Marker zuletzt -> liegt oben

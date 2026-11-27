@@ -167,16 +167,27 @@ dialog img { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto .
 .pin .dot {
   position: absolute; width: 18px; height: 18px; left: -9px; top: -9px; border: 3px solid var(--ink); box-shadow: 2px 2px 0 var(--ink);
 }
+.pin .pin-avatar {
+  position: absolute; width: 32px; height: 32px; left: -16px; top: -16px; border: 3px solid var(--ink); border-radius: 50%;
+  object-fit: cover; background: var(--panel); box-shadow: 2px 2px 0 var(--ink);
+}
+.pin.has-avatar .dot { display: none; }
 .pin .nm {
   position: absolute; left: 50%; top: 12px; transform: translateX(-50%); white-space: nowrap; font-weight: 800; font-size: .78rem;
   background: var(--panel); border: 2px solid var(--ink); padding: 0 .3rem;
 }
+.pin.has-avatar .nm { top: 18px; }
 .pin.runner .dot { background: var(--runner); }
 .pin.hunter .dot { background: var(--hunter); }
+.pin.runner .pin-avatar { border-color: var(--runner); }
+.pin.hunter .pin-avatar { border-color: var(--hunter); }
 .pin.stale { opacity: .55; }
 .pin.caught .dot { background: #777; }
 .pin.outside .dot { outline: 3px solid var(--gold); }
 .pin.me .dot { background: var(--me); border-radius: 50%; }
+.pin.me .pin-avatar { border-color: var(--me); }
+.drawing-popup .row { max-width: 20rem; }
+.drawing-popup .btn { flex: 1 1 auto; }
 
 /* Admin */
 .fields { display: grid; gap: .8rem; }

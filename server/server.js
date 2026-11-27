@@ -90,6 +90,7 @@ const DEFAULTS = {
   locationIntervalSec: 60,       // wie oft der Standort geteilt wird
   headStartMin: 0,               // Vorsprung: Hunter sehen die Runner erst nach X Minuten (0 = aus)
   autoEndAfterMin: 0,            // Spiel endet automatisch nach X Minuten (0 = aus)
+  recordTrail: false,             // GPS-Punkte sammeln und beim nächsten Standort-Ping als Weg senden
   showTrail: true,               // Spur der bisherigen Route anzeigen
   fuzzMeters: 0,                 // Standort für Hunter um bis zu X Meter verwischen (0 = aus)
   huntersVisibleToHunters: true, // Hunter sehen sich gegenseitig
@@ -1045,7 +1046,7 @@ function nearestPoi(g, loc, maxM) {
   }
   return best;
 }
-function pointInZone(g, lat, lng) {
+function isInsidePlayZone(g, lat, lng) {
   const s = g.settings;
   if (!s.zoneEnabled) return true;
   if (s.zonePolygon.length >= 3) {
@@ -1060,6 +1061,12 @@ function pointInZone(g, lat, lng) {
     }
     return inside;
   }
+  return haversine(lat, lng, s.zoneLat, s.zoneLng) <= s.zoneRadiusM;
+}
+function pointInZone(g, lat, lng) {
+  const s = g.settings;
+  if (!s.zoneEnabled) return true;
+  if (s.zonePolygon.length >= 3) return isInsidePlayZone(g, lat, lng);
   return haversine(lat, lng, s.zoneLat, s.zoneLng) <= s.zoneRadiusM * 0.92;
 }
 function zoneBoundaryDistanceM(g, lat, lng) {
@@ -1414,13 +1421,13 @@ function buildState(g, auth) {
         const [la, ln] = conv(last);
         loc = { lat: la, lng: ln, acc: fuzzM > 0 ? Math.max(last.acc, fuzzM) : last.acc, ts: last.ts };
         const tracked = hunterView && hasEffect(g, 'tracker', t.id, now);
-        if (s.showTrail || ended || tracked || overview) {
+        if (s.showTrail || s.recordTrail || ended || tracked || overview) {
           trail = (tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300)).map((l) => {
             const [a, b] = tracked ? [l.lat, l.lng] : conv(l); return [a, b, l.ts];
           });
         }
       }
-      if (s.zoneEnabled && t.role === 'runner') outside = !pointInZone(g, last.lat, last.lng);
+      if (s.zoneEnabled && t.role === 'runner') outside = !isInsidePlayZone(g, last.lat, last.lng);
     }
     const ph = vis ? photosBy[t.id] || [] : [];
     const out = {
@@ -1487,11 +1494,12 @@ function buildState(g, auth) {
     // Spielleitung: darf Fotos in die Galerie übernehmen (nur Admins)?
     canFeature: isAdmin ? !!auth.mgr?.superAdmin : undefined,
     settings: s,
-    ...((isAdmin || viewerRole === 'hunter') ? {
-      drawings: (g.drawings || []).map(({ id, type, lat, lng, sizeM, label, createdBy, createdAt }) => ({
-        id, type, lat, lng, sizeM, label, createdBy, createdAt,
+    drawings: (g.drawings || [])
+      .filter((drawing) => isAdmin || (drawing.visibility || 'hunters') === 'all' || (drawing.visibility || 'hunters') === viewerRole)
+      .map(({ id, type, lat, lng, sizeM, points, label, createdBy, createdByRole, createdAt, visibility }) => ({
+        id, type, lat, lng, sizeM, points: points?.map(({ lat: pointLat, lng: pointLng }) => ({ lat: pointLat, lng: pointLng })),
+        label, createdBy, createdByRole, createdAt, visibility: visibility || 'hunters',
       })),
-    } : {}),
     self,
     players,
     photos: g.photos.filter((ph) => visibleIds.has(ph.pid)).map(({ id, pid, ts, quest, reactions }) => ({
@@ -2354,21 +2362,68 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'drawings' && m === 'POST') {
     if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen einzeichnen');
     const b = await readJSON(req);
-    if (!['point', 'circle', 'square'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
-    const { lat, lng } = parseLoc(b);
-    if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
-      throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
+    if (!['point', 'circle', 'square', 'freehand'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
+    const visibility = auth.admin ? (b.visibility || 'all') : 'hunters';
+    if (!['all', 'hunter', 'runner'].includes(visibility)) throw new HttpError(400, 'Ungültige Sichtbarkeit der Kartenmarkierung');
+    let drawing;
+    if (b.type === 'freehand') {
+      if (!Array.isArray(b.points) || b.points.length < 2 || b.points.length > 500) throw new HttpError(400, 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+      drawing = { type: 'freehand', points: b.points.map((point) => parseLoc(point)) };
+    } else {
+      const { lat, lng } = parseLoc(b);
+      if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
+        throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
+      }
+      drawing = { type: b.type, lat, lng, sizeM: b.type === 'point' ? 0 : Math.round(Number(b.sizeM)) };
     }
     g.drawings ||= [];
     if (g.drawings.length >= 200) throw new HttpError(409, 'Es können höchstens 200 Kartenmarkierungen gespeichert werden');
-    const drawing = {
-      id: rid(4), type: b.type, lat, lng, sizeM: b.type === 'point' ? 0 : Math.round(Number(b.sizeM)),
+    Object.assign(drawing, {
+      id: rid(4),
       label: String(b.label || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60),
-      createdBy: auth.admin ? 'Spielleitung' : auth.player.name, createdAt: Date.now(),
-    };
+      createdBy: auth.admin ? 'Spielleitung' : auth.player.name,
+      createdByRole: auth.admin ? 'admin' : 'hunter', visibility, createdAt: Date.now(),
+    });
     g.drawings.push(drawing);
     save(); notify(g.code);
     return sendJSON(res, 201, drawing);
+  }
+  const drawingUpdate = rest.match(/^drawings\/([A-Za-z0-9]+)$/);
+  if (drawingUpdate && m === 'PATCH') {
+    if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen bearbeiten');
+    g.drawings ||= [];
+    const drawing = g.drawings.find((item) => item.id === drawingUpdate[1]);
+    if (!drawing) throw new HttpError(404, 'Kartenmarkierung nicht gefunden');
+    if (!auth.admin && (drawing.createdByRole || (drawing.createdBy === 'Spielleitung' ? 'admin' : 'hunter')) !== 'hunter') {
+      throw new HttpError(403, 'Nur die Spielleitung darf diese Kartenmarkierung bearbeiten');
+    }
+    const b = await readJSON(req);
+    if (drawing.type === 'freehand') {
+      if (b.points !== undefined) {
+        if (!Array.isArray(b.points) || b.points.length < 2 || b.points.length > 500) throw new HttpError(400, 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+        drawing.points = b.points.map((point) => parseLoc(point));
+      }
+      if (b.lat !== undefined || b.lng !== undefined) {
+        const { lat, lng } = parseLoc({ lat: b.lat, lng: b.lng });
+        const anchor = drawing.points[0];
+        const dLat = lat - anchor.lat, dLng = lng - anchor.lng;
+        const points = drawing.points.map((point) => parseLoc({ lat: point.lat + dLat, lng: point.lng + dLng }));
+        drawing.points = points;
+      }
+    } else {
+      if (b.lat !== undefined || b.lng !== undefined) {
+        const { lat, lng } = parseLoc({ lat: b.lat ?? drawing.lat, lng: b.lng ?? drawing.lng });
+        drawing.lat = lat; drawing.lng = lng;
+      }
+      if (b.sizeM !== undefined) {
+        if (drawing.type === 'point' || !Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000) {
+          throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
+        }
+        drawing.sizeM = Math.round(Number(b.sizeM));
+      }
+    }
+    save(); notify(g.code);
+    return sendJSON(res, 200, drawing);
   }
   const drawingDelete = rest.match(/^drawings\/([A-Za-z0-9]+)$/);
   if (drawingDelete && m === 'DELETE') {
@@ -2376,6 +2431,9 @@ async function handleGame(req, res, url, code, rest) {
     g.drawings ||= [];
     const index = g.drawings.findIndex((drawing) => drawing.id === drawingDelete[1]);
     if (index < 0) throw new HttpError(404, 'Kartenmarkierung nicht gefunden');
+    if (!auth.admin && (g.drawings[index].createdByRole || (g.drawings[index].createdBy === 'Spielleitung' ? 'admin' : 'hunter')) !== 'hunter') {
+      throw new HttpError(403, 'Nur die Spielleitung darf diese Kartenmarkierung entfernen');
+    }
     g.drawings.splice(index, 1);
     save(); notify(g.code);
     return sendJSON(res, 200, { ok: true });
@@ -2650,7 +2708,7 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org",
+  "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.tile.opentopomap.org https://server.arcgisonline.com",
   "connect-src 'self'",
   "frame-ancestors 'none'",
   "base-uri 'self'",

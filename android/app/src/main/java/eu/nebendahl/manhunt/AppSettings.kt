@@ -12,7 +12,7 @@ object AppSettings {
 
     /** system | dark | light */
     val theme = MutableStateFlow("system")
-    /** standard | topo (OpenTopoMap mit Höhenlinien) */
+    /** standard | topo | satellite */
     val mapStyle = MutableStateFlow("standard")
     /** Bildschirm während eines laufenden Spiels anlassen */
     val keepScreenOn = MutableStateFlow(false)

@@ -1,6 +1,6 @@
 'use strict';
 (() => {
-  const { $, h, api, dur, ago, clock, toast, account } = MH;
+  const { $, h, api, dur, ago, clock, toast, account, getMapStyle, setMapStyle, mapTileConfig } = MH;
   let CAT = { abilities: {}, quests: {} };
   api('/api/catalog').then((c) => { CAT = c; if (S) renderActions(); }).catch(() => {});
 
@@ -24,6 +24,16 @@
     const R = 6371000, r = Math.PI / 180;
     const a = Math.sin(((lat2 - lat1) * r) / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(((lng2 - lng1) * r) / 2) ** 2;
     return 2 * R * Math.asin(Math.sqrt(a));
+  }
+  function isInsideZone(lat, lng) {
+    const points = S.settings.zonePolygon || [];
+    if (points.length < 3) return haversine(lat, lng, S.settings.zoneLat, S.settings.zoneLng) <= S.settings.zoneRadiusM;
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const a = points[i], b = points[j];
+      if ((a.lat > lat) !== (b.lat > lat) && lng < ((b.lng - a.lng) * (lat - a.lat)) / (b.lat - a.lat) + a.lng) inside = !inside;
+    }
+    return inside;
   }
   function compass(lat1, lng1, lat2, lng2) {
     const r = Math.PI / 180;
@@ -110,7 +120,9 @@
   let map, didFit = false;
   const layers = { markers: new Map(), trails: new Map(), circles: new Map(), drawings: [], self: null, selfAcc: null, zone: null, zoneKind: null, extras: [] };
   let lastFix = null, watchId = null, tracking = false, geoErr = '', wakeLock = null, nextSendAt = 0, sending = false;
-  let activeDrawType = null, drawingSig = '';
+  let activeDrawType = null, drawingSig = '', movingDrawingId = null;
+  const pendingTrail = [];
+  let previewDrawing = null, freehandPoints = [], freehandPointerId = null;
   let uploading = false, localLastPhoto = 0;
   let audioCtx = null, lastAlarmAt = 0, wasOverdue = false, releaseHandled = false;
   let seenPhotos = null, seenMsg = null, prevStatus = null, prevCaught = null, photoSig = '', bannerSig = '';
@@ -148,6 +160,11 @@
   /* --- Standort --- */
   function onFix(pos) {
     lastFix = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy || 0, ts: Date.now() };
+    if (S?.settings.recordTrail && shouldShare() && lastFix.acc <= 500
+      && (!pendingTrail.length || haversine(pendingTrail[pendingTrail.length - 1].lat, pendingTrail[pendingTrail.length - 1].lng, lastFix.lat, lastFix.lng) >= 5)) {
+      pendingTrail.push(lastFix);
+      if (pendingTrail.length > 500) pendingTrail.shift();
+    } else if (S && !S.settings.recordTrail) pendingTrail.length = 0;
     if (geoErr) { geoErr = ''; if (S) renderLage(); }
     updateSelfMarker();
   }
@@ -177,8 +194,21 @@
     try {
       const fix = await freshFix();
       if (!fix) { nextSendAt = nowMs() + 10000; return; }
-      const r = await api(`/api/g/${CODE}/location`, { method: 'POST', token: TOKEN, body: { lat: fix.lat, lng: fix.lng, acc: fix.acc } });
-      nextSendAt = nowMs() + (r.nextInMs || (S.self.sendIntervalSec || S.settings.locationIntervalSec) * 1000);
+      if (S.settings.recordTrail) {
+        const snapshot = pendingTrail.slice();
+        const cutoff = Date.now() - 29 * 60 * 1000;
+        const points = snapshot.filter((p) => p.ts >= cutoff).map((p) => ({
+          lat: p.lat, lng: p.lng, acc: p.acc, ts: Math.round(p.ts + offset),
+        }));
+        const last = points[points.length - 1];
+        if (!last || last.ts < Math.round(fix.ts + offset)) points.push({ lat: fix.lat, lng: fix.lng, acc: fix.acc, ts: Math.round(fix.ts + offset) });
+        await api(`/api/g/${CODE}/locations`, { method: 'POST', token: TOKEN, body: { points } });
+        pendingTrail.splice(0, snapshot.length);
+        nextSendAt = nowMs() + (S.self.sendIntervalSec || S.settings.locationIntervalSec) * 1000;
+      } else {
+        const r = await api(`/api/g/${CODE}/location`, { method: 'POST', token: TOKEN, body: { lat: fix.lat, lng: fix.lng, acc: fix.acc } });
+        nextSendAt = nowMs() + (r.nextInMs || (S.self.sendIntervalSec || S.settings.locationIntervalSec) * 1000);
+      }
       if (S) renderLage();
     } catch (e) {
       if (e.status === 401) authLost();
@@ -191,54 +221,130 @@
   /* ---------------------------------------------------------------- */
   function initMap() {
     map = L.map('map', { zoomControl: true }).setView([51.16, 10.45], 6);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' }).addTo(map);
+    const initialTiles = mapTileConfig();
+    let activeTileLayer = L.tileLayer(initialTiles.url, initialTiles.options).addTo(map);
+    const mapStyle = $('#mapStyle');
+    L.DomEvent.disableClickPropagation(mapStyle.parentElement);
+    L.DomEvent.disableScrollPropagation(mapStyle.parentElement);
+    mapStyle.value = getMapStyle();
+    mapStyle.addEventListener('change', () => {
+      try { setMapStyle(mapStyle.value); }
+      catch (error) { toast(`Kartenstil konnte nicht gespeichert werden: ${error.message}`); }
+      const tiles = mapTileConfig(mapStyle.value);
+      const nextTileLayer = L.tileLayer(tiles.url, tiles.options).addTo(map);
+      activeTileLayer.remove();
+      activeTileLayer = nextTileLayer;
+    });
     $('#fitBtn').addEventListener('click', fitAll);
     $('#meBtn').addEventListener('click', () => { if (lastFix) map.setView([lastFix.lat, lastFix.lng], Math.max(map.getZoom(), 16)); else toast('Dein Standort ist noch nicht bekannt.'); });
     if (me().role === 'admin') $('#meBtn').hidden = true;
     if (me().role === 'hunter' || me().role === 'admin') initDrawingControls();
     map.on('click', (event) => {
-      if (!activeDrawType) return;
+      if (event.originalEvent?.target.closest?.('.maptools')) return;
+      if (movingDrawingId) {
+        const drawing = (S.drawings || []).find((item) => item.id === movingDrawingId);
+        movingDrawingId = null;
+        if (!drawing) return;
+        $('#drawingStatus').textContent = 'Wird verschoben …';
+        api(`/api/g/${CODE}/drawings/${encodeURIComponent(drawing.id)}`, {
+          method: 'PATCH', token: TOKEN, body: { lat: event.latlng.lat, lng: event.latlng.lng },
+        }).then(() => { $('#drawingStatus').textContent = ''; refresh(); })
+          .catch((e) => { $('#drawingStatus').textContent = ''; toast(e.message); });
+        return;
+      }
+      if (!activeDrawType || activeDrawType === 'freehand') return;
       const type = activeDrawType;
       activeDrawType = null;
       map.getContainer().style.cursor = '';
       $('#drawingStatus').textContent = 'Wird gespeichert …';
       const body = { type, lat: event.latlng.lat, lng: event.latlng.lng };
       if (type !== 'point') body.sizeM = Number($('#drawingSize').value);
+      if (me().role === 'admin') body.visibility = $('#drawingVisibility').value;
       api(`/api/g/${CODE}/drawings`, { method: 'POST', token: TOKEN, body })
         .then(() => { $('#drawingStatus').textContent = ''; refresh(); })
         .catch((e) => { $('#drawingStatus').textContent = ''; toast(e.message); });
     });
+    const mapEl = map.getContainer();
+    mapEl.addEventListener('pointerdown', (event) => {
+      if (activeDrawType !== 'freehand' || event.button !== 0 || event.target.closest('.maptools')) return;
+      event.preventDefault();
+      freehandPointerId = event.pointerId;
+      freehandPoints = [map.mouseEventToLatLng(event)];
+      map.dragging.disable();
+      previewDrawing = L.polyline(freehandPoints, { color: '#c7301f', weight: 4, dashArray: '6 4' }).addTo(map);
+      mapEl.setPointerCapture(event.pointerId);
+    });
+    mapEl.addEventListener('pointermove', (event) => {
+      if (event.pointerId !== freehandPointerId) return;
+      const point = map.mouseEventToLatLng(event);
+      const previous = freehandPoints[freehandPoints.length - 1];
+      if (map.latLngToContainerPoint(point).distanceTo(map.latLngToContainerPoint(previous)) < 5) return;
+      if (freehandPoints.length < 500) freehandPoints.push(point);
+      previewDrawing?.setLatLngs(freehandPoints);
+    });
+    const stopFreehand = (event, save) => {
+      if (event.pointerId !== freehandPointerId) return;
+      freehandPointerId = null;
+      map.dragging.enable();
+      previewDrawing?.remove(); previewDrawing = null;
+      const points = freehandPoints.map((point) => ({ lat: point.lat, lng: point.lng }));
+      freehandPoints = [];
+      if (!save) return;
+      if (points.length < 2) { toast('Zum Freihandzeichnen die Karte gedrückt halten und ziehen.'); return; }
+      activeDrawType = null; mapEl.style.cursor = '';
+      $('#drawingStatus').textContent = 'Wird gespeichert …';
+      api(`/api/g/${CODE}/drawings`, { method: 'POST', token: TOKEN, body: { type: 'freehand', points } })
+        .then(() => { $('#drawingStatus').textContent = ''; refresh(); })
+        .catch((e) => { $('#drawingStatus').textContent = ''; toast(e.message); });
+    };
+    mapEl.addEventListener('pointerup', (event) => stopFreehand(event, true));
+    mapEl.addEventListener('pointercancel', (event) => stopFreehand(event, false));
   }
   function initDrawingControls() {
     const type = h('select', { id: 'drawingType', 'aria-label': 'Form der Kartenmarkierung' },
       h('option', { value: 'point' }, 'Punkt'),
       h('option', { value: 'circle' }, 'Kreis'),
-      h('option', { value: 'square' }, 'Quadrat'));
+      h('option', { value: 'square' }, 'Quadrat'),
+      h('option', { value: 'freehand' }, 'Freihandlinie'));
     const size = h('input', { id: 'drawingSize', type: 'number', min: '25', max: '10000', step: '25', value: '200', title: 'Kreisradius oder halbe Seitenlänge in Metern' });
+    const visibility = me().role === 'admin' ? h('select', { id: 'drawingVisibility', 'aria-label': 'Sichtbarkeit der Kartenmarkierung' },
+      h('option', { value: 'all' }, 'Für alle sichtbar'),
+      h('option', { value: 'hunter' }, 'Nur für Hunter sichtbar'),
+      h('option', { value: 'runner' }, 'Nur für Runner sichtbar')) : null;
     const start = h('button', { class: 'btn small light', type: 'button', onclick: () => {
       const selected = type.value;
-      if (selected !== 'point' && (!Number.isFinite(Number(size.value)) || Number(size.value) < 25 || Number(size.value) > 10000)) {
+      if (['circle', 'square'].includes(selected) && (!Number.isFinite(Number(size.value)) || Number(size.value) < 25 || Number(size.value) > 10000)) {
         toast('Größe muss zwischen 25 und 10.000 Metern liegen.'); return;
       }
+      movingDrawingId = null;
       activeDrawType = selected;
       map.getContainer().style.cursor = 'crosshair';
-      $('#drawingStatus').textContent = 'Tippe auf die Karte, um die Markierung zu setzen.';
+      $('#drawingStatus').textContent = selected === 'freehand'
+        ? 'Karte gedrückt halten und die Linie ziehen.'
+        : 'Tippe auf die Karte, um die Markierung zu setzen.';
     } }, 'Einzeichnen');
     const cancel = h('button', { class: 'btn small light', type: 'button', onclick: () => {
-      activeDrawType = null; map.getContainer().style.cursor = ''; $('#drawingStatus').textContent = '';
+      activeDrawType = null; movingDrawingId = null; map.getContainer().style.cursor = ''; $('#drawingStatus').textContent = '';
+      if (freehandPointerId != null) {
+        freehandPointerId = null; map.dragging.enable(); previewDrawing?.remove(); previewDrawing = null; freehandPoints = [];
+      }
     } }, 'Abbrechen');
     const tools = h('div', { class: 'maptools' },
-      h('strong', {}, 'Hunter-Markierung'),
-      type, size,
+      h('strong', {}, me().role === 'admin' ? 'Kartenmarkierung' : 'Hunter-Markierung'),
+      type, size, visibility,
       h('span', { class: 'small' }, 'Kreisradius / halbe Quadratseite (m)'),
       h('div', { class: 'row' }, start, cancel),
       h('span', { id: 'drawingStatus', class: 'small' }));
-    type.addEventListener('change', () => { size.disabled = type.value === 'point'; });
-    size.disabled = type.value === 'point';
+    L.DomEvent.disableClickPropagation(tools);
+    L.DomEvent.disableScrollPropagation(tools);
+    type.addEventListener('change', () => { size.disabled = !['circle', 'square'].includes(type.value); });
+    size.disabled = !['circle', 'square'].includes(type.value);
     $('.mapbtns').append(tools);
   }
-  function pinIcon(cls, name) {
-    const el = h('div', { class: `pin ${cls}` }, h('div', { class: 'dot' }), h('div', { class: 'nm', text: name }));
+  function pinIcon(cls, name, avatar = null) {
+    const el = h('div', { class: `pin ${cls}${avatar ? ' has-avatar' : ''}` },
+      avatar ? h('img', { class: 'pin-avatar', src: `/api/avatar/${encodeURIComponent(name)}?v=${encodeURIComponent(avatar)}`, alt: '' }) : null,
+      h('div', { class: 'dot' }), h('div', { class: 'nm', text: name }));
     return L.divIcon({ className: '', html: el.outerHTML, iconSize: [0, 0] });
   }
   function popupFor(pid) {
@@ -257,15 +363,15 @@
       seen.add(p.id);
       const stale = S.game.status === 'running' && nowMs() - p.loc.ts > s.locationIntervalSec * 2500 + 30000;
       const cls = `${p.role}${p.caught ? ' caught' : ''}${stale ? ' stale' : ''}${p.outside ? ' outside' : ''}`;
-      const key = `${cls}|${p.name}`;
+      const key = `${cls}|${p.name}|${p.avatar || ''}`;
       let mk = layers.markers.get(p.id);
       if (!mk) {
-        mk = L.marker([p.loc.lat, p.loc.lng], { icon: pinIcon(cls, p.name), keyboard: false }).addTo(map);
+        mk = L.marker([p.loc.lat, p.loc.lng], { icon: pinIcon(cls, p.name, p.avatar), keyboard: false }).addTo(map);
         mk._pid = p.id; mk._key = key; mk.bindPopup(() => popupFor(mk._pid));
         layers.markers.set(p.id, mk);
       } else {
         mk.setLatLng([p.loc.lat, p.loc.lng]);
-        if (mk._key !== key) { mk.setIcon(pinIcon(cls, p.name)); mk._key = key; }
+        if (mk._key !== key) { mk.setIcon(pinIcon(cls, p.name, p.avatar)); mk._key = key; }
       }
       const color = p.role === 'runner' ? '#0f8a4a' : '#c7301f';
       const pts = p.trail.map((t) => [t[0], t[1]]);
@@ -318,7 +424,9 @@
     layers.drawings = [];
     for (const drawing of drawings) {
       let layer;
-      if (drawing.type === 'point') {
+      if (drawing.type === 'freehand') {
+        layer = L.polyline((drawing.points || []).map((p) => [p.lat, p.lng]), { color: '#c7301f', weight: 4, opacity: 0.9 });
+      } else if (drawing.type === 'point') {
         layer = L.circleMarker([drawing.lat, drawing.lng], { radius: 8, color: '#14201a', weight: 2, fillColor: '#c7301f', fillOpacity: 1 });
       } else if (drawing.type === 'circle') {
         layer = L.circle([drawing.lat, drawing.lng], { radius: drawing.sizeM, color: '#c7301f', weight: 3, fillOpacity: 0.15 });
@@ -330,17 +438,54 @@
           [drawing.lat + latOffset, drawing.lng + lngOffset],
         ], { color: '#c7301f', weight: 3, fillOpacity: 0.15 });
       }
-      const label = drawing.label || ({ point: 'Punkt', circle: `Kreis (${drawing.sizeM} m Radius)`, square: `Quadrat (${drawing.sizeM} m halbe Seitenlänge)` }[drawing.type]);
-      const popup = h('div', {},
-        h('strong', {}, label),
-        h('div', { class: 'small' }, `Eingezeichnet von ${drawing.createdBy}`),
-        h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+      const label = drawing.label || ({
+        point: 'Punkt', circle: `Kreis (${drawing.sizeM} m Radius)`,
+        square: `Quadrat (${drawing.sizeM} m halbe Seitenlänge)`, freehand: 'Freihandlinie',
+      }[drawing.type]);
+      const controls = [];
+      if (drawing.type !== 'point') {
+        controls.push(h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+          const factor = 0.8;
+          if (drawing.type !== 'freehand') {
+            const sizeM = Math.max(25, Math.round(drawing.sizeM * factor));
+            await updateDrawing(drawing.id, { sizeM });
+          } else {
+            const center = drawing.points.reduce((c, p) => ({ lat: c.lat + p.lat / drawing.points.length, lng: c.lng + p.lng / drawing.points.length }), { lat: 0, lng: 0 });
+            await updateDrawing(drawing.id, { points: drawing.points.map((p) => ({ lat: center.lat + (p.lat - center.lat) * factor, lng: center.lng + (p.lng - center.lng) * factor })) });
+          }
+        } }, '− Verkleinern'));
+        controls.push(h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+          const factor = 1.25;
+          if (drawing.type !== 'freehand') {
+            const sizeM = Math.min(10000, Math.round(drawing.sizeM * factor));
+            await updateDrawing(drawing.id, { sizeM });
+          } else {
+            const center = drawing.points.reduce((c, p) => ({ lat: c.lat + p.lat / drawing.points.length, lng: c.lng + p.lng / drawing.points.length }), { lat: 0, lng: 0 });
+            await updateDrawing(drawing.id, { points: drawing.points.map((p) => ({ lat: center.lat + (p.lat - center.lat) * factor, lng: center.lng + (p.lng - center.lng) * factor })) });
+          }
+        } }, '+ Vergrößern'));
+      }
+      controls.push(h('button', { class: 'btn small light', type: 'button', onclick: () => {
+        activeDrawType = null;
+        movingDrawingId = drawing.id;
+        $('#drawingStatus').textContent = 'Tippe auf die Karte, um die Form zu verschieben.';
+        toast('Tippe auf die Karte, um die Form zu verschieben.');
+      } }, 'Verschieben'));
+      controls.push(h('button', { class: 'btn small light', type: 'button', onclick: async () => {
           try { await api(`/api/g/${CODE}/drawings/${encodeURIComponent(drawing.id)}`, { method: 'DELETE', token: TOKEN }); refresh(); }
           catch (e) { toast(e.message); }
         } }, 'Entfernen'));
+      const popup = h('div', { class: 'stack drawing-popup' },
+        h('strong', {}, label),
+        h('div', { class: 'small' }, `Eingezeichnet von ${drawing.createdBy}`),
+        h('div', { class: 'row' }, controls));
       layer.addTo(map).bindPopup(popup);
       layers.drawings.push(layer);
     }
+  }
+  async function updateDrawing(id, body) {
+    try { await api(`/api/g/${CODE}/drawings/${encodeURIComponent(id)}`, { method: 'PATCH', token: TOKEN, body }); refresh(); }
+    catch (e) { toast(e.message); }
   }
   function pickupPopup(pu) {
     const d = lastFix ? haversine(lastFix.lat, lastFix.lng, pu.lat, pu.lng) : null;
@@ -361,11 +506,17 @@
   function updateSelfMarker() {
     if (!map || !lastFix) return;
     const ll = [lastFix.lat, lastFix.lng];
+    const own = S.players.find((p) => p.id === me().id);
+    const key = `me|${own?.name || 'Ich'}|${own?.avatar || ''}`;
     if (!layers.self) {
-      layers.self = L.marker(ll, { icon: pinIcon('me', 'Ich'), keyboard: false, zIndexOffset: 1000 }).addTo(map);
+      layers.self = L.marker(ll, { icon: pinIcon('me', 'Ich', own?.avatar), keyboard: false, zIndexOffset: 1000 }).addTo(map);
+      layers.self._key = key;
       layers.selfAcc = L.circle(ll, { radius: lastFix.acc, color: '#2a62d9', weight: 1, fillOpacity: 0.08 }).addTo(map);
       if (!didFit) fitAll(true);
-    } else { layers.self.setLatLng(ll); layers.selfAcc.setLatLng(ll); layers.selfAcc.setRadius(lastFix.acc); }
+    } else {
+      layers.self.setLatLng(ll); layers.selfAcc.setLatLng(ll); layers.selfAcc.setRadius(lastFix.acc);
+      if (layers.self._key !== key) { layers.self.setIcon(pinIcon('me', 'Ich', own?.avatar)); layers.self._key = key; }
+    }
   }
   function fitAll(auto) {
     const pts = [];
@@ -805,7 +956,7 @@
     const g = S.game, s = S.settings, r = me().role;
     if (g.status === 'running' && shouldShare() && !tracking) a.push({ bad: true, text: 'Dein Standort ist nicht freigegeben. Tippe im Tab „Lage“ auf „Standort freigeben“.' });
     if (tracking && geoErr) a.push({ bad: true, text: geoErr });
-    if (g.status === 'running' && r === 'runner' && !me().caught && s.zoneEnabled && lastFix && haversine(lastFix.lat, lastFix.lng, s.zoneLat, s.zoneLng) > s.zoneRadiusM) a.push({ bad: true, text: 'Du bist außerhalb der Spielzone!' });
+    if (g.status === 'running' && r === 'runner' && !me().caught && s.zoneEnabled && lastFix && !isInsideZone(lastFix.lat, lastFix.lng)) a.push({ bad: true, text: 'Du bist außerhalb der Spielzone!' });
     const ps = photoState();
     if (ps && ps.overdue) a.push({ bad: false, text: 'Foto fällig! Tippe im Tab „Lage“ auf „Foto aufnehmen“.' });
     const live = S.self.live;
@@ -870,6 +1021,7 @@
       if (g.status === 'lobby') { seenPhotos = new Set(); photoSig = ''; localLastPhoto = 0; }
     }
     if (prev && (prev.settings.locationIntervalSec !== S.settings.locationIntervalSec || prev.self.live !== S.self.live)) nextSendAt = 0;
+    if (prev?.settings.recordTrail && !S.settings.recordTrail) pendingTrail.length = 0;
     if (seenInbox === null) seenInbox = new Set((S.self.inbox || []).map((m) => m.id));
     else for (const m of S.self.inbox || []) if (!seenInbox.has(m.id)) { seenInbox.add(m.id); toast(m.text, 6000); buzz(m.kind === 'bad' ? [400, 150, 400] : [150]); }
     if (g.status === 'running' && !prev) releaseHandled = !(g.releaseAt && nowMs() < g.releaseAt);

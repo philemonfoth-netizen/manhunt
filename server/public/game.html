@@ -30,6 +30,14 @@
     <div class="mapwrap">
       <div id="map" role="application" aria-label="Karte"></div>
       <div class="mapbtns">
+        <label class="maptools map-style-tools" for="mapStyle">
+          <span>Kartenstil</span>
+          <select id="mapStyle" aria-label="Kartenstil auswählen">
+            <option value="standard">Standard</option>
+            <option value="topo">Topografisch</option>
+            <option value="satellite">Satellit</option>
+          </select>
+        </label>
         <button class="btn small light" id="fitBtn">Alle zeigen</button>
         <button class="btn small light" id="meBtn">Ich</button>
       </div>

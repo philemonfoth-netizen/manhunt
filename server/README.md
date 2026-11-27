@@ -28,6 +28,8 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 * **Fähigkeiten:** Runner: Freeze (Hunter eingefroren), Tarnkappe, Köder (falsche Position), Nebelwand, Fotojoker, Befreiung. Hunter: Radar (Live-Standort aller Runner), Peilung, Fotobefehl, Spurenleser, Eisbrecher. Beide: Schild. Pro Spiel einstellbar: erlaubt, Anzahl zum Start, im Spiel erhältlich, Dauer.
 * **Pickups:** An großen Orten (Supermärkte, Märkte, Bahnhöfe – Daten von OpenStreetMap/Overpass) tauchen Fähigkeiten zum Einsammeln auf, **höchstens eine pro 1 km Umkreis**. Ohne passende Orte werden zufällige Punkte verwendet.
 * **Anti-Cheat:** Die Android-App meldet aktive VPNs und Fake-GPS-Apps. Der Server erkennt außerdem Teleports (unmögliche Geschwindigkeit), Genauigkeit 0 m und exakt gleichbleibende Koordinaten. Pro Spiel: aus / Spielleitung warnen / blockieren. Optional prüft der Server IP-Adressen auf VPN/Proxy (`VPN_CHECK=ipapi`).
+* **Kartenmarkierungen:** Hunter und Spielleitung können Punkte, Kreise, Quadrate und Freihandlinien einzeichnen. Hunter-Markierungen bleiben im Hunter-Team; die Spielleitung kann pro Markierung „Alle“, „Hunter“ oder „Runner“ als Sichtbarkeit festlegen. Formen lassen sich verschieben, skalieren und entfernen.
+* **Wegerfassung:** In den Spieleinstellungen aktivieren. GPS-Punkte werden lokal gesammelt und erst mit dem nächsten Standort-Ping gebündelt als Wegverlauf übertragen.
 
 ## Neu in 2.7: Schönere E-Mails und Datenschutz (DSGVO)
 
@@ -42,7 +44,7 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 * **Datenauskunft** (Art. 15/20): Profil → „Konto & Datenschutz“ bzw. App → Einstellungen → Datenschutz lädt ein ZIP mit `daten.json` (Konto, Einwilligungen, Statistik, Freunde, Runden mit eigenen Standorten, Chat, Fotos, Vorlagen, Meldungen) und allen eigenen Fotos.
 * **Löschen** (Art. 17): Beim Löschen eines Kontos werden jetzt auch die Standorte, Fotos, Chat- und Sprachnachrichten der Person in allen Runden gelöscht und ihr Name in Ergebnissen durch „Gelöschter Spieler“ ersetzt; Galerie-Fotos der Person werden entfernt. Admins löschen Konten genauso gründlich. Im Web kann man jetzt auch Passwort ändern und das Konto löschen.
 * **Aufbewahrung:** Nach `RETENTION_DAYS` (30) werden neben den Standorten jetzt auch Chat, Sprachnachrichten und private Spielmeldungen beendeter Runden gelöscht. Unbestätigte Konten nach `UNVERIFIED_DAYS` (7) Tagen, erledigte Meldungen nach 90, alle nach 180 Tagen.
-* **Keine Drittanbieter mehr beim Laden der Seite:** Die Kartenbibliothek Leaflet wird jetzt selbst ausgeliefert statt von unpkg.com (Content-Security-Policy entsprechend verschärft). Nur die Kartenkacheln kommen weiterhin von OpenStreetMap; das steht in der Datenschutzerklärung.
+* **Kartenstile:** In der App unter Einstellungen → Darstellung oder im Kartenmenü einer Runde können Standard (OpenStreetMap), Topografisch (OpenTopoMap) und Satellit (Esri World Imagery) gewählt werden. Die Auswahl wird lokal auf dem Gerät gespeichert; beim Wechsel werden Kartenkacheln direkt vom gewählten Anbieter geladen.
 
 ## Neu in 2.6.1: Mit-Spielleitung, Melden, Sperren, Vorlagen, offene Runden
 
@@ -116,11 +118,12 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 | Vorsprung für Runner (Hunter sehen sie erst nach X Min.) | aus |
 | Standort verwischen (Hunter sehen nur ±X Meter genau) | aus |
 | Spur der bisherigen Route | an |
+| Wegerfassung: GPS-Punkte sammeln und beim Standort-Ping als Weg senden | aus |
 | Hunter sehen Entfernung + Himmelsrichtung zum nächsten Runner | an |
 | Runner sehen sich gegenseitig / Hunter sehen sich / Runner sehen Hunter | an / an / aus |
 | „Gefangen“-Funktion, Auto-Ende wenn alle gefangen | an |
 | Zeitlimit (Runner gewinnen bei Ablauf) | aus |
-| Spielzone (Kreis auf der Karte, Warnung beim Verlassen) | aus |
+| Spielzone (Kreis oder eingezeichnetes Polygon, Warnung beim Verlassen) | aus |
 | Nachrichten der Spielleitung an alle | immer |
 | Live-Ansicht der Spielleitung (alles exakt), Spieler entfernen, Spiel zurücksetzen | immer |
 
@@ -129,7 +132,7 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 * **HTTPS ist Pflicht.** Standort und Kamera funktionieren nur über HTTPS. Mit Caddy hast du das.
 * **Die Seite muss im Vordergrund bleiben.** Browser pausieren Webseiten im Hintergrund oder bei gesperrtem Bildschirm, dann kommen keine Standorte mehr an. Die Seite hält den Bildschirm per „Wake Lock“ wach und warnt, wenn der Standort nicht freigegeben ist. Ein Handy mit Powerbank in der Jackentasche geht also, gesperrtes Display nicht.
 * **Foto-Erinnerungen** kommen als Ton, Vibration und Banner, solange die Seite offen ist. Echte Push-Nachrichten bei gesperrtem Handy wären ein späteres Upgrade (Web Push, geht bei iPhones nur mit installierter Web-App).
-* Karte: Leaflet und OpenStreetMap-Kacheln werden vom Handy direkt bei `unpkg.com` bzw. `tile.openstreetmap.org` geladen. Das ist für private Runden völlig okay. Für ein öffentliches Angebot solltest du Leaflet selbst hosten und einen eigenen Kachelserver nutzen.
+* Karte: Leaflet wird selbst ausgeliefert. Kartenkacheln kommen je nach gewähltem Stil direkt von OpenStreetMap, OpenTopoMap oder Esri World Imagery. Dabei sieht der jeweilige Anbieter die IP-Adresse des Geräts; Hinweise dazu stehen in der Datenschutzerklärung.
 
 ## Installation
 

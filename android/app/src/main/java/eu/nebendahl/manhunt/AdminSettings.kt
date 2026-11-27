@@ -73,6 +73,7 @@ private val GROUPS: List<Pair<String, List<F>>> = listOf(
         F.Num("headStartMin", "Vorsprung für Runner (Minuten)", "0 = aus"),
         F.Num("fuzzMeters", "Standort verwischen (Meter)", "0 = aus"),
         F.Bool("showTrail", "Spur der bisherigen Route anzeigen"),
+        F.Bool("recordTrail", "Wegerfassung aktivieren", "GPS-Positionen sammeln und beim nächsten Standort-Ping gebündelt als Wegverlauf übertragen"),
         F.Bool("showDistance", "Hunter sehen Entfernung zum nächsten Runner"),
         F.Bool("runnersVisibleToRunners", "Runner sehen sich gegenseitig"),
         F.Bool("huntersVisibleToHunters", "Hunter sehen sich gegenseitig"),

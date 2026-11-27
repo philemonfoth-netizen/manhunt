@@ -29,6 +29,7 @@
     ] },
     { group: 'Standort', items: [
       { k: 'locationIntervalSec', t: 'num', label: 'Standort-Intervall (Sekunden)', hint: 'So oft wird der Standort normal geteilt. 60 = jede Minute.' },
+      { k: 'recordTrail', t: 'bool', label: 'Wegerfassung aktivieren', hint: 'GPS-Positionen werden gesammelt und beim nächsten Standort-Ping gebündelt als Wegverlauf übertragen.' },
       { k: 'headStartMin', t: 'num', label: 'Vorsprung für Runner (Minuten)', hint: 'Hunter sehen die Runner erst nach dieser Zeit. 0 = aus.' },
       { k: 'fuzzMeters', t: 'num', label: 'Standort verwischen (Meter)', hint: 'Hunter sehen die Runner nur ungefähr, um bis zu X Meter versetzt. 0 = aus.' },
       { k: 'showTrail', t: 'bool', label: 'Spur der bisherigen Route anzeigen' },
@@ -249,7 +250,8 @@
               lng: Number(values.zoneLng) || 10.45,
             };
             zoneMap = L.map(mapEl).setView([center.lat, center.lng], nested.zonePolygon.length ? 14 : 6);
-            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' }).addTo(zoneMap);
+            const tiles = MH.mapTileConfig();
+            L.tileLayer(tiles.url, tiles.options).addTo(zoneMap);
             zoneMap.on('click', (event) => {
               if (nested.zonePolygon.length >= 100) { toast('Ein Spielbereich kann höchstens 100 Eckpunkte haben.'); return; }
               nested.zonePolygon.push({ lat: event.latlng.lat, lng: event.latlng.lng });

@@ -27,6 +27,33 @@ window.MH = (() => {
     set(v) { if (v) localStorage.setItem(ACC, JSON.stringify(v)); else localStorage.removeItem(ACC); },
     token() { const a = account.get(); return a && a.token; },
   };
+  const MAP_STYLE_KEY = 'manhunt:map-style';
+  const MAP_STYLES = {
+    standard: {
+      label: 'Standard',
+      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' },
+    },
+    topo: {
+      label: 'Topografisch',
+      url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+      options: { maxZoom: 17, subdomains: 'abc', attribution: '&copy; OpenTopoMap (CC-BY-SA) &copy; OpenStreetMap-Mitwirkende' },
+    },
+    satellite: {
+      label: 'Satellit',
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      options: { maxZoom: 19, attribution: 'Tiles &copy; Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community' },
+    },
+  };
+  function getMapStyle() {
+    const stored = localStorage.getItem(MAP_STYLE_KEY);
+    return Object.prototype.hasOwnProperty.call(MAP_STYLES, stored) ? stored : 'standard';
+  }
+  function setMapStyle(style) {
+    if (!Object.prototype.hasOwnProperty.call(MAP_STYLES, style)) throw new Error('Unbekannter Kartenstil');
+    localStorage.setItem(MAP_STYLE_KEY, style);
+  }
+  const mapTileConfig = (style = getMapStyle()) => MAP_STYLES[style] || MAP_STYLES.standard;
 
   /** Grund für eine Meldung abfragen (null = abgebrochen) */
   const REPORT_REASONS = ['Unangemessen', 'Privatsphäre', 'Beleidigung', 'Schummeln', 'Spam', 'Sonstiges'];
@@ -119,5 +146,5 @@ window.MH = (() => {
       msg);
   }
 
-  return { $, h, api, dur, ago, clock, toast, account, enablePush, pushCard, isIos, standalone, askReport };
+  return { $, h, api, dur, ago, clock, toast, account, enablePush, pushCard, isIos, standalone, askReport, getMapStyle, setMapStyle, mapTileConfig };
 })();

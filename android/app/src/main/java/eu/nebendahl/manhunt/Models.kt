@@ -70,6 +70,7 @@ data class Settings(
     val voiceEnabled: Boolean = true,
     val allChatEnabled: Boolean = false,
     val spectatorDelaySec: Int = 120,
+    val recordTrail: Boolean = false,
 )
 
 data class GameInfo(
@@ -523,6 +524,7 @@ fun parseState(j: JSONObject): GameState {
             allChatEnabled = s.optBoolean("allChatEnabled", false),
             voiceEnabled = s.optBoolean("voiceEnabled", false),
             spectatorDelaySec = s.optInt("spectatorDelaySec", 120),
+            recordTrail = s.optBoolean("recordTrail", false),
         ),
         self = SelfInfo(
             id = me.strOrNull("id"), name = me.optString("name"), role = me.optString("role"), caught = me.optBoolean("caught"),

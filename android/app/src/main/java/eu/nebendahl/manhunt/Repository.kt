@@ -46,6 +46,7 @@ object GameRepository {
     /** Anzahl der Positionen, die im Funkloch gesammelt wurden und noch nachgereicht werden. */
     val queued = MutableStateFlow(0)
     private val offlineQueue = ArrayDeque<Pair<Loc, Boolean>>()
+    private val recordedFixes = ArrayDeque<Pair<Loc, Boolean>>()
     private var anchor: Loc? = null
     private var lastMoveAt = 0L
 
@@ -115,6 +116,7 @@ object GameRepository {
         myFix.value = null
         localLastPhoto.value = 0L
         nextSendAt = 0L
+        synchronized(recordedFixes) { recordedFixes.clear() }
         connect()
     }
 
@@ -128,6 +130,7 @@ object GameRepository {
         localLastPhoto.value = 0L
         nextSendAt = 0L
         synchronized(offlineQueue) { offlineQueue.clear() }
+        synchronized(recordedFixes) { recordedFixes.clear() }
         queued.value = 0
     }
 
@@ -180,6 +183,9 @@ object GameRepository {
         val st = Api.state(s.code, s.token)
         clockOffset = st.now - System.currentTimeMillis()
         val prev = state.value
+        if (prev?.settings?.recordTrail == true && !st.settings.recordTrail) {
+            synchronized(recordedFixes) { recordedFixes.clear() }
+        }
         if (prev != null && (prev.game.status != st.game.status || prev.self.sendIntervalSec != st.self.sendIntervalSec ||
                 prev.self.live != st.self.live)
         ) nextSendAt = 0L // sofort senden, z. B. wenn man gerade live geschaltet wurde
@@ -219,6 +225,15 @@ object GameRepository {
         val now = System.currentTimeMillis()
         val fix = Loc(lat, lng, acc, now)
         lastFixMock = mock
+        val st = state.value
+        synchronized(recordedFixes) {
+            if (st != null && st.settings.recordTrail && st.shouldShare() && acc <= 500.0
+                && (recordedFixes.lastOrNull()?.first?.let { haversine(it.lat, it.lng, lat, lng) >= 5.0 } != false)
+            ) {
+                recordedFixes.addLast(fix to mock)
+                while (recordedFixes.size > 500) recordedFixes.removeFirst()
+            } else if (st?.settings?.recordTrail != true) recordedFixes.clear()
+        }
         synchronized(recentFixes) {
             recentFixes.addLast(fix to mock)
             while (recentFixes.isNotEmpty() && now - recentFixes.first().first.ts > 15_000) recentFixes.removeFirst()
@@ -247,24 +262,41 @@ object GameRepository {
         sending = true
         scope.launch {
             try {
-                // Erst die im Funkloch gesammelten Positionen nachreichen (der Server nimmt nur neuere als die letzte an)
-                val pending = synchronized(offlineQueue) { offlineQueue.toList() }
-                if (pending.isNotEmpty()) {
-                    Api.postLocations(s.code, s.token, pending)
-                    synchronized(offlineQueue) { repeat(pending.size) { if (offlineQueue.isNotEmpty()) offlineQueue.removeFirst() } }
+                if (st.settings.recordTrail) {
+                    val offline = synchronized(offlineQueue) { offlineQueue.toList() }
+                    val trail = synchronized(recordedFixes) { recordedFixes.toList() }
+                    val points = (offline + trail.map { (point, isMock) -> point.copy(ts = point.ts + clockOffset) to isMock } +
+                        (fix.copy(ts = fix.ts + clockOffset) to mock))
+                        .distinctBy { it.first.ts }
+                        .sortedBy { it.first.ts }
+                        .takeLast(500)
+                    Api.postLocations(s.code, s.token, points)
+                    synchronized(offlineQueue) { repeat(minOf(offline.size, offlineQueue.size)) { offlineQueue.removeFirst() } }
+                    synchronized(recordedFixes) { repeat(minOf(trail.size, recordedFixes.size)) { recordedFixes.removeFirst() } }
                     queued.value = offlineQueue.size
+                    lastSentAt.value = System.currentTimeMillis()
+                    nextSendAt = System.currentTimeMillis() + (st.self.sendIntervalSec * 850L)
+                } else {
+                    // Erst im Funkloch gesammelte Positionen nachreichen (der Server nimmt nur neuere an).
+                    val pending = synchronized(offlineQueue) { offlineQueue.toList() }
+                    if (pending.isNotEmpty()) {
+                        Api.postLocations(s.code, s.token, pending)
+                        synchronized(offlineQueue) { repeat(minOf(pending.size, offlineQueue.size)) { offlineQueue.removeFirst() } }
+                        queued.value = offlineQueue.size
+                    }
+                    val next = Api.postLocation(s.code, s.token, fix.lat, fix.lng, fix.acc, mock)
+                    if (next.ok) lastSentAt.value = System.currentTimeMillis()
+                    nextSendAt = System.currentTimeMillis() + (next.nextInMs * 0.85).toLong()
                 }
-                val next = Api.postLocation(s.code, s.token, fix.lat, fix.lng, fix.acc, mock)
-                if (next.ok) lastSentAt.value = System.currentTimeMillis()
-                // Etwas früher wieder senden dürfen, damit das Intervall nicht durch GPS-Verzögerung wächst
-                nextSendAt = System.currentTimeMillis() + (next.nextInMs * 0.85).toLong()
             } catch (e: ApiException) {
                 when {
                     e.status == 0 -> {
                         // Keine Verbindung: Position merken (in Server-Zeit) und später nachreichen
-                        synchronized(offlineQueue) {
-                            offlineQueue.addLast(fix.copy(ts = fix.ts + clockOffset) to mock)
-                            while (offlineQueue.size > 500) offlineQueue.removeFirst()
+                        if (!st.settings.recordTrail) {
+                            synchronized(offlineQueue) {
+                                offlineQueue.addLast(fix.copy(ts = fix.ts + clockOffset) to mock)
+                                while (offlineQueue.size > 500) offlineQueue.removeFirst()
+                            }
                         }
                         queued.value = offlineQueue.size
                         nextSendAt = System.currentTimeMillis() + maxOf(5_000L, st.self.sendIntervalSec * 1000L)

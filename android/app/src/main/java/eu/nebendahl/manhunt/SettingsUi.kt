@@ -100,9 +100,9 @@ fun SettingsScreen(onBack: () -> Unit, openProfile: () -> Unit) {
                     Text("Design")
                     Chips(listOf("system" to "Wie System", "dark" to "Dunkel", "light" to "Hell"), theme) { AppSettings.set(AppSettings.theme, "theme", it) }
                     Text("Kartenstil", Modifier.padding(top = 6.dp))
-                    Chips(listOf("standard" to "Standard", "topo" to "Topografisch"), mapStyle) { AppSettings.set(AppSettings.mapStyle, "mapStyle", it) }
+                    Chips(listOf("standard" to "Standard", "topo" to "Topografisch", "satellite" to "Satellit"), mapStyle) { AppSettings.set(AppSettings.mapStyle, "mapStyle", it) }
                     Text(
-                        "Topografisch zeigt Höhenlinien und Wege – gut im Wald und Gelände. Gilt ab dem nächsten Öffnen der Karte.",
+                        "Topografisch zeigt Höhenlinien und Wege. Satellit verwendet Esri World Imagery. Die Auswahl gilt sofort.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -166,7 +166,14 @@ fun SettingsScreen(onBack: () -> Unit, openProfile: () -> Unit) {
                 Section("ℹ️ Über Manhunt") {
                     Text("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                     Text("Server: ${BuildConfig.BASE_URL}", style = MaterialTheme.typography.bodySmall)
-                    Text("Karten: © OpenStreetMap-Mitwirkende" + if (mapStyle == "topo") ", OpenTopoMap (CC-BY-SA)" else "", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        when (mapStyle) {
+                            "topo" -> "Karten: © OpenStreetMap-Mitwirkende, OpenTopoMap (CC-BY-SA)"
+                            "satellite" -> "Karten: Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
+                            else -> "Karten: © OpenStreetMap-Mitwirkende"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { open(ctx, BuildConfig.BASE_URL) }) { Text("Website") }
                         TextButton(onClick = { open(ctx, "https://git.nebendahl.eu/Mrcoolgamer-Inc/manhunt") }) { Text("Quellcode") }
