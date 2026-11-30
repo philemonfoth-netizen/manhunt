@@ -76,6 +76,10 @@ data class Settings(
 )
 
 data class GeoCoord(val lat: Double, val lng: Double)
+data class MapDrawing(
+    val id: String, val type: String, val lat: Double?, val lng: Double?, val sizeM: Double,
+    val points: List<GeoCoord>, val color: String, val label: String, val createdBy: String,
+)
 data class MissionSite(val id: String, val name: String, val lat: Double, val lng: Double, val radiusM: Double)
 data class RescueState(
     val active: Boolean, val hasPrisoners: Boolean, val startedAt: Long?, val targetName: String?,
@@ -173,6 +177,7 @@ data class GameState(
     val canFeature: Boolean = false,
     val gameplay: GameplayState = GameplayState(),
     val hunterAlerts: List<HunterAlert> = emptyList(),
+    val drawings: List<MapDrawing> = emptyList(),
 )
 
 data class LobbyInfo(
@@ -547,6 +552,14 @@ fun parseState(j: JSONObject): GameState {
         } ?: GameplayState(mode = s.optString("gameMode", "convert")),
         hunterAlerts = j.optJSONArray("hunterAlerts")?.objects()?.map {
             HunterAlert(it.optString("id"), it.optLong("ts"), it.optString("kind"), it.optString("text"))
+        } ?: emptyList(),
+        drawings = j.optJSONArray("drawings")?.objects()?.map { item ->
+            MapDrawing(
+                item.optString("id"), item.optString("type"), item.optDouble("lat", Double.NaN).takeIf { it.isFinite() },
+                item.optDouble("lng", Double.NaN).takeIf { it.isFinite() }, item.optDouble("sizeM", 0.0),
+                item.optJSONArray("points")?.objects()?.map { point -> GeoCoord(point.getDouble("lat"), point.getDouble("lng")) } ?: emptyList(),
+                item.optString("color", "#c7301f"), item.optString("label"), item.optString("createdBy"),
+            )
         } ?: emptyList(),
         settings = Settings(
             locationIntervalSec = s.optInt("locationIntervalSec", 120),

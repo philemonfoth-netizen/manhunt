@@ -29,6 +29,10 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 data class CallParticipant(val id: String, val name: String, val avatar: Long?, val role: String, val muted: Boolean = false)
+data class DirectHunterCall(
+    val id: String, val status: String, val fromId: String, val fromName: String,
+    val toId: String, val toName: String, val incoming: Boolean,
+)
 
 object HunterCallSessions {
     private var current: HunterCall? = null
@@ -44,14 +48,17 @@ object HunterCallSessions {
 /** WebRTC mesh call. Admins join with receive-only audio transceivers. */
 class HunterCall(private val context: Context, private val code: String, private val token: String, private val admin: Boolean) {
     val participants = androidx.compose.runtime.mutableStateOf<List<CallParticipant>>(emptyList())
+    val directCalls = androidx.compose.runtime.mutableStateOf<List<DirectHunterCall>>(emptyList())
     val speaking = androidx.compose.runtime.mutableStateOf<Set<String>>(emptySet())
     var muted by androidx.compose.runtime.mutableStateOf(false)
         private set
     var joined by androidx.compose.runtime.mutableStateOf(false)
         private set
+    val activeCallIsDirect get() = activeDirectCallId != null
     var error by androidx.compose.runtime.mutableStateOf<String?>(null)
         private set
     @Volatile private var selfId = ""
+    @Volatile private var activeDirectCallId: String? = null
     private var factory: PeerConnectionFactory? = null
     private var audioDevice: org.webrtc.audio.JavaAudioDeviceModule? = null
     private var signalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -65,9 +72,10 @@ class HunterCall(private val context: Context, private val code: String, private
     private var oldSpeakerphone: Boolean? = null
     private data class Peer(val connection: PeerConnection, val pending: MutableList<IceCandidate> = mutableListOf())
 
-    suspend fun join() {
+    suspend fun join(directCallId: String? = null) {
         if (joined) return
         error = null
+        activeDirectCallId = directCallId
         signalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         initialize()
         joined = true
@@ -110,7 +118,7 @@ class HunterCall(private val context: Context, private val code: String, private
 
     suspend fun poll() {
         if (!joined) return
-        val result = withContext(Dispatchers.IO) { Api.callPoll(code, token) }
+        val result = withContext(Dispatchers.IO) { Api.callPoll(code, token, activeDirectCallId) }
         error = null
         selfId = result.getString("selfId")
         result.optJSONArray("iceServers")?.let { configured ->
@@ -149,7 +157,7 @@ class HunterCall(private val context: Context, private val code: String, private
             val peer = makePeer(remote.id)
             val offer = createDescription(peer.connection, offer = true)
             setLocal(peer.connection, offer)
-            withContext(Dispatchers.IO) { Api.callSignal(code, token, remote.id, "offer", sdpJson(peer.connection.localDescription)) }
+            withContext(Dispatchers.IO) { Api.callSignal(code, token, remote.id, "offer", sdpJson(peer.connection.localDescription), activeDirectCallId) }
         }
         val signals = result.getJSONArray("signals")
         for (i in 0 until signals.length()) handleSignal(signals.getJSONObject(i), current)
@@ -168,7 +176,7 @@ class HunterCall(private val context: Context, private val code: String, private
                 if (candidate == null || !joined) return
                 val json = JSONObject().put("sdpMid", candidate.sdpMid).put("sdpMLineIndex", candidate.sdpMLineIndex).put("candidate", candidate.sdp)
                 signalScope.launch {
-                    runCatching { Api.callSignal(code, token, remoteId, "candidate", json) }
+                    runCatching { Api.callSignal(code, token, remoteId, "candidate", json, activeDirectCallId) }
                 }
             }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
@@ -206,7 +214,7 @@ class HunterCall(private val context: Context, private val code: String, private
                 flushCandidates(peer)
                 val answer = createDescription(peer.connection, offer = false)
                 setLocal(peer.connection, answer)
-                withContext(Dispatchers.IO) { Api.callSignal(code, token, sender.id, "answer", sdpJson(peer.connection.localDescription)) }
+                withContext(Dispatchers.IO) { Api.callSignal(code, token, sender.id, "answer", sdpJson(peer.connection.localDescription), activeDirectCallId) }
             }
             "answer" -> {
                 if (peer.connection.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
@@ -281,7 +289,7 @@ class HunterCall(private val context: Context, private val code: String, private
         if (admin || !joined || muted == value) return
         localAudio?.setEnabled(!value)
         try {
-            withContext(Dispatchers.IO) { Api.callMute(code, token, value) }
+            withContext(Dispatchers.IO) { Api.callMute(code, token, value, activeDirectCallId) }
             muted = value
             refreshParticipants()
         } catch (e: Exception) {
@@ -291,7 +299,7 @@ class HunterCall(private val context: Context, private val code: String, private
     }
 
     private suspend fun refreshParticipants() {
-        val result = withContext(Dispatchers.IO) { Api.callPoll(code, token) }
+        val result = withContext(Dispatchers.IO) { Api.callPoll(code, token, activeDirectCallId) }
         val members = result.getJSONArray("participants")
         participants.value = List(members.length()) { i ->
             val item = members.getJSONObject(i)
@@ -303,12 +311,35 @@ class HunterCall(private val context: Context, private val code: String, private
         }
     }
 
+    suspend fun refreshDirectCalls() {
+        val result = withContext(Dispatchers.IO) { Api.directCalls(code, token) }
+        val calls = result.optJSONArray("calls") ?: org.json.JSONArray()
+        directCalls.value = List(calls.length()) { index ->
+            val item = calls.getJSONObject(index)
+            DirectHunterCall(
+                item.getString("id"), item.optString("status"), item.optString("fromId"), item.optString("fromName"),
+                item.optString("toId"), item.optString("toName"), item.optBoolean("incoming"),
+            )
+        }
+    }
+
+    suspend fun startDirectCall(targetId: String) {
+        withContext(Dispatchers.IO) { Api.startDirectCall(code, token, targetId) }
+        refreshDirectCalls()
+    }
+
+    suspend fun respondDirectCall(id: String, action: String) {
+        withContext(Dispatchers.IO) { Api.directCallAction(code, token, id, action) }
+        refreshDirectCalls()
+    }
+
     suspend fun leave() {
         val wasJoined = joined
         joined = false
         pollJob?.cancel(); pollJob = null
         peers.keys.toList().forEach(::closePeer)
-        runCatching { if (wasJoined) withContext(Dispatchers.IO) { Api.callLeave(code, token) } }
+        runCatching { if (wasJoined) withContext(Dispatchers.IO) { Api.callLeave(code, token, activeDirectCallId) } }
+        activeDirectCallId = null
         participants.value = emptyList()
         speaking.value = emptySet()
         muted = false

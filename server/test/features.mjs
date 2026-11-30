@@ -47,7 +47,7 @@ const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(300, 1)]);
 await start();
 const admin = await account('ProfImpossible', 'test');
 const T = admin.adminToken;
-const A = {}; for (const n of ['Rita', 'Rolf', 'Hans', 'Zoe']) A[n] = await account(n);
+const A = {}; for (const n of ['Rita', 'Rolf', 'Hans', 'Zoe', 'Alex']) A[n] = await account(n);
 
 console.log('SQLite + Neustart');
 let g = await api('/api/admin/games', { token: T, body: { name: 'Feat', settings: {
@@ -60,6 +60,7 @@ const C = g.code;
 const R = await api(`/api/g/${C}/join`, { acc: A.Rita.token, body: { role: 'runner' } });
 const R2 = await api(`/api/g/${C}/join`, { acc: A.Rolf.token, body: { role: 'runner' } });
 const H = await api(`/api/g/${C}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
+const H2 = await api(`/api/g/${C}/join`, { acc: A.Alex.token, body: { role: 'hunter' } });
 const S = await api(`/api/g/${C}/join`, { acc: A.Zoe.token, body: { role: 'spectator' } });
 ok(S.role === 'spectator', 'Zuschauer kann beitreten');
 let marks = await api(`/api/g/${C}/state`, { token: H.token });
@@ -73,11 +74,22 @@ let movedMark = await api(`/api/g/${C}/drawings/${mark.id}`, { method: 'PATCH', 
 ok(movedMark.lat === 52.51 && movedMark.sizeM === 250, 'Hunter können Formen verschieben und skalieren');
 mark = await api(`/api/g/${C}/drawings`, { token: H.token, body: { type: 'freehand', points: [{ lat: 52.49, lng: 13.39 }, { lat: 52.5, lng: 13.4 }] } });
 ok(mark.http === 201 && mark.type === 'freehand' && mark.points.length === 2, 'Hunter können Freihandlinien einzeichnen');
+mark = await api(`/api/g/${C}/drawings`, { token: H.token, body: {
+  type: 'polygon', points: [{ lat: 52.49, lng: 13.39 }, { lat: 52.5, lng: 13.4 }, { lat: 52.51, lng: 13.39 }],
+  color: '#2277cc', label: 'Sammelbereich',
+} });
+ok(mark.http === 201 && mark.type === 'polygon' && mark.color === '#2277cc' && mark.label === 'Sammelbereich',
+  'Hunter können Polygone mit eigener Farbe und Beschriftung einzeichnen');
+mark = await api(`/api/g/${C}/drawings/${mark.id}`, { method: 'PATCH', token: H.token, body: {
+  points: [{ lat: 52.49, lng: 13.39 }, { lat: 52.5, lng: 13.4 }, { lat: 52.51, lng: 13.39 }, { lat: 52.52, lng: 13.4 }],
+  color: '#33aa55',
+} });
+ok(mark.type === 'polygon' && mark.points.length === 4 && mark.color === '#33aa55', 'Polygonpunkte und Farbe lassen sich nach dem Einzeichnen anpassen');
 ok((await api(`/api/g/${C}/drawings`, { token: R.token, body: { type: 'circle', lat: 52.5, lng: 13.4, sizeM: 100 } })).http === 403, 'Runner dürfen keine Hunter-Kartenmarkierungen anlegen');
 marks = await api(`/api/g/${C}/state`, { token: H.token });
-ok(marks.drawings.length === 3, 'Markierungen werden dem Hunter-Team angezeigt');
+ok(marks.drawings.length === 4, 'Markierungen werden dem Hunter-Team angezeigt');
 marks = await api(`/api/g/${C}/state`, { token: T });
-ok(marks.drawings.length === 3, 'Spielleitung sieht die Hunter-Kartenmarkierungen');
+ok(marks.drawings.length === 4, 'Spielleitung sieht die Hunter-Kartenmarkierungen');
 marks = await api(`/api/g/${C}/state`, { token: S.token });
 ok(marks.drawings.length === 0, 'Zuschauer erhalten keine privaten Hunter-Kartenmarkierungen');
 const allMark = await api(`/api/g/${C}/drawings`, { token: T, body: { type: 'point', lat: 52.51, lng: 13.41, visibility: 'all' } });
@@ -87,7 +99,7 @@ ok(allMark.visibility === 'all' && hunterMark.visibility === 'hunter' && runnerM
 ok((await api(`/api/g/${C}/drawings/${allMark.id}`, { method: 'PATCH', token: H.token, body: { lat: 52.52, lng: 13.42 } })).http === 403, 'Hunter können Admin-Markierungen nicht bearbeiten');
 ok((await api(`/api/g/${C}/drawings/${allMark.id}`, { method: 'DELETE', token: H.token })).http === 403, 'Hunter können Admin-Markierungen nicht entfernen');
 marks = await api(`/api/g/${C}/state`, { token: H.token });
-ok(marks.drawings.length === 5 && marks.drawings.some((drawing) => drawing.id === allMark.id)
+ok(marks.drawings.length === 6 && marks.drawings.some((drawing) => drawing.id === allMark.id)
   && marks.drawings.some((drawing) => drawing.id === hunterMark.id)
   && !marks.drawings.some((drawing) => drawing.id === runnerMark.id), 'Hunter sehen allgemeine und für Hunter bestimmte Markierungen');
 marks = await api(`/api/g/${C}/state`, { token: R.token });
@@ -97,7 +109,7 @@ ok(marks.drawings.length === 2 && marks.drawings.some((drawing) => drawing.id ==
 marks = await api(`/api/g/${C}/state`, { token: S.token });
 ok(marks.drawings.length === 1 && marks.drawings[0].id === allMark.id, 'Zuschauer sehen allgemeine, aber keine Team-Markierungen');
 marks = await api(`/api/g/${C}/state`, { token: T });
-ok(marks.drawings.length === 6, 'Spielleitung sieht Markierungen aller Sichtbarkeiten');
+ok(marks.drawings.length === 7, 'Spielleitung sieht Markierungen aller Sichtbarkeiten');
 await api(`/api/admin/games/${C}/start`, { token: T, body: {} });
 await api(`/api/g/${C}/location`, { token: R.token, body: { lat: 52.501, lng: 13.401, acc: 6 } });
 await api(`/api/g/${C}/location`, { token: H.token, body: { lat: 52.502, lng: 13.402, acc: 6 } });
@@ -177,6 +189,27 @@ ok((await api(`/api/g/${missionGame.code}/mission/complete`, { method: 'POST', t
   && (await api(`/api/g/${missionGame.code}/state`, { token: T })).game.status === 'ended',
   'Runner können die am Standort serverseitig geprüfte Mission erfüllen und gewinnen');
 
+const directCall = await api(`/api/g/${C}/call/direct`, { token: H.token, body: { targetId: H2.id } });
+ok(directCall.http === 201, 'Hunter kann einen separaten Einzelanruf starten');
+const incomingDirect = await api(`/api/g/${C}/call/direct`, { token: H2.token });
+ok(incomingDirect.calls.some((call) => call.id === directCall.id && call.incoming && call.status === 'ringing'),
+  'Angerufener Hunter sieht den Einzelanruf und kann ihn annehmen');
+ok((await api(`/api/g/${C}/call/direct`, { token: R.token, body: { targetId: H2.id } })).http === 403,
+  'Runner dürfen keine Hunter-Einzelanrufe starten');
+await api(`/api/g/${C}/call/direct/${directCall.id}/accept`, { method: 'POST', token: H2.token, body: {} });
+const directRoom = await api(`/api/g/${C}/call/direct/${directCall.id}`, { token: H.token });
+ok(directRoom.participants.some((member) => member.id === H.id) && directRoom.participants.some((member) => member.id === H2.id),
+  'Angenommener Einzelanruf verbindet genau die beiden Hunter');
+await api(`/api/g/${C}/call/direct/${directCall.id}`, { token: H2.token });
+ok((await api(`/api/g/${C}/call/direct/${directCall.id}/signal`, { method: 'POST', token: H.token, body: {
+  targetId: H2.id, type: 'offer', data: { type: 'offer', sdp: 'test' },
+} })).http === 201, 'WebRTC-Signalisierung wird innerhalb des Einzelanrufs weitergeleitet');
+const directSignal = await api(`/api/g/${C}/call/direct/${directCall.id}`, { token: H2.token });
+ok(directSignal.signals.some((signal) => signal.senderId === H.id), 'Empfänger erhält die Einzelanruf-Signalisierung');
+await api(`/api/g/${C}/call/direct/${directCall.id}/leave`, { method: 'POST', token: H.token, body: {} });
+ok((await api(`/api/g/${C}/call/direct/${directCall.id}`, { token: H2.token })).http === 409,
+  'Einzelanruf endet für beide, sobald ein Teilnehmer auflegt');
+
 const callAdmin = await api(`/api/g/${C}/call`, { token: T });
 const callHunter = await api(`/api/g/${C}/call`, { token: H.token });
 ok(callAdmin.http === 200 && callAdmin.iceServers.some((server) => server.urls), 'Spielleitung kann dem Hunter-Anruf als Zuhörer mit ICE-Konfiguration beitreten');
@@ -212,7 +245,8 @@ ok(st.game.status === 'running' && st.players.find((p) => p.name === 'Rita').loc
 ok(st.settings.zonePolygon.length === 3 && !st.players.find((p) => p.name === 'Rita').outside, 'Gezeichneter Spielbereich wird gespeichert und für Runner ausgewertet');
 ok(st.settings.recordTrail === true, 'Wegerfassungseinstellung wird gespeichert');
 marks = await api(`/api/g/${C}/state`, { token: H.token });
-ok(marks.drawings.length === 5, 'Hunter-Kartenmarkierungen überleben einen Neustart und bleiben gefiltert');
+ok(marks.drawings.length === 6 && marks.drawings.some((drawing) => drawing.label === 'Sammelbereich' && drawing.color === '#33aa55'),
+  'Hunter-Kartenmarkierungen einschließlich Polygonfarbe überleben einen Neustart und bleiben gefiltert');
 ok(fs.existsSync(path.join(DATA, 'manhunt.sqlite')), 'Datenbank-Datei manhunt.sqlite angelegt');
 
 console.log('Offline-Positionen nachreichen');

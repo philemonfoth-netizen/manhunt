@@ -29,6 +29,10 @@ object Api {
         .writeTimeout(60, TimeUnit.SECONDS)
         .addInterceptor(vpnHeader)
         .build()
+    private val routingClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
     private fun url(path: String) = BuildConfig.BASE_URL + path
@@ -242,21 +246,50 @@ object Api {
 
     fun voiceBytes(code: String, token: String, id: String): ByteArray = call(get("/api/g/$code/chat/voice/$id", token))
 
+    /** Direkte Anfrage ohne Konto-/VPN-Header: der externe Fußweg-Router erhält Start und Ziel. */
+    fun footRoute(startLat: Double, startLng: Double, endLat: Double, endLng: Double): JSONObject {
+        val coords = "$startLng,$startLat;$endLng,$endLat"
+        val request = Request.Builder()
+            .url("https://routing.openstreetmap.de/routed-foot/route/v1/driving/$coords?overview=full&geometries=geojson&steps=false")
+            .get().build()
+        try {
+            routingClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw ApiException(response.code, "Routing-Dienst antwortet mit HTTP ${response.code}")
+                return JSONObject(body)
+            }
+        } catch (error: IOException) {
+            throw ApiException(0, "Fußwegroute konnte nicht berechnet werden: keine Verbindung zum Routing-Dienst")
+        } catch (error: org.json.JSONException) {
+            throw ApiException(0, "Routing-Dienst hat eine ungültige Antwort geliefert")
+        }
+    }
+
     fun sendPrivateMessage(code: String, token: String, text: String, playerId: String? = null) {
         val body = JSONObject().put("text", text)
         if (playerId != null) body.put("playerId", playerId)
         json(post("/api/g/$code/private-chat", token, body))
     }
 
-    fun callPoll(code: String, token: String): JSONObject = json(get("/api/g/$code/call", token))
-    fun callSignal(code: String, token: String, targetId: String, type: String, data: JSONObject) {
-        json(post("/api/g/$code/call/signal", token, JSONObject().put("targetId", targetId).put("type", type).put("data", data)))
+    fun callPoll(code: String, token: String, directId: String? = null): JSONObject =
+        json(get(directId?.let { "/api/g/$code/call/direct/$it" } ?: "/api/g/$code/call", token))
+    fun callSignal(code: String, token: String, targetId: String, type: String, data: JSONObject, directId: String? = null) {
+        val path = directId?.let { "/api/g/$code/call/direct/$it/signal" } ?: "/api/g/$code/call/signal"
+        json(post(path, token, JSONObject().put("targetId", targetId).put("type", type).put("data", data)))
     }
-    fun callMute(code: String, token: String, muted: Boolean) {
-        json(post("/api/g/$code/call/mute", token, JSONObject().put("muted", muted)))
+    fun callMute(code: String, token: String, muted: Boolean, directId: String? = null) {
+        val path = directId?.let { "/api/g/$code/call/direct/$it/mute" } ?: "/api/g/$code/call/mute"
+        json(post(path, token, JSONObject().put("muted", muted)))
     }
-    fun callLeave(code: String, token: String) {
-        json(post("/api/g/$code/call/leave", token, JSONObject()))
+    fun callLeave(code: String, token: String, directId: String? = null) {
+        val path = directId?.let { "/api/g/$code/call/direct/$it/leave" } ?: "/api/g/$code/call/leave"
+        json(post(path, token, JSONObject()))
+    }
+    fun directCalls(code: String, token: String): JSONObject = json(get("/api/g/$code/call/direct", token))
+    fun startDirectCall(code: String, token: String, targetId: String): JSONObject =
+        json(post("/api/g/$code/call/direct", token, JSONObject().put("targetId", targetId)))
+    fun directCallAction(code: String, token: String, id: String, action: String): JSONObject =
+        json(post("/api/g/$code/call/direct/$id/$action", token, JSONObject()))
     }
     fun callAvatarBytes(username: String): ByteArray {
         val encoded = URLEncoder.encode(username, Charsets.UTF_8.name()).replace("+", "%20")

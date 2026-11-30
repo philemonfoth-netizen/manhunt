@@ -13,6 +13,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.view.MotionEvent
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -39,6 +40,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +59,7 @@ import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +97,12 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
     val liveFix by GameRepository.myFix.collectAsState()
     // Im Archiv (vergangenes Spiel) nicht die aktuelle GPS-Position einblenden
     val fix = if (useMyGps) liveFix else null
+    val scope = rememberCoroutineScope()
+    val routePicking = remember(st.game.code) { mutableStateOf(false) }
+    val routePoints = remember(st.game.code) { mutableStateOf<List<GeoCoord>>(emptyList()) }
+    val routeStatus = remember(st.game.code) { mutableStateOf("") }
+    val currentState by rememberUpdatedState(st)
+    val currentFix by rememberUpdatedState(fix)
     val mapView = remember {
         MapView(ctx).apply {
             setTileSource(mapTileSource(mapStyle))
@@ -103,6 +113,43 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
             maxZoomLevel = 19.0
             controller.setZoom(6.0)
             controller.setCenter(GeoPoint(51.1, 10.4))
+        }
+    }
+    val routeTapOverlay = remember(mapView) {
+        object : Overlay() {
+            override fun onSingleTapConfirmed(event: MotionEvent?, map: MapView?): Boolean {
+                if (!routePicking.value || event == null || map == null) return false
+                val destination = map.projection.fromPixels(event.x.toInt(), event.y.toInt())
+                routePicking.value = false
+                routeStatus.value = "Fußwegroute wird berechnet …"
+                val start = currentFix ?: currentState.me()?.loc
+                if (start == null) {
+                    routeStatus.value = "Dein GPS-Standort ist noch nicht verfügbar."
+                    return true
+                }
+                scope.launch {
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            Api.footRoute(start.lat, start.lng, destination.latitude, destination.longitude)
+                        }
+                        val route = result.optJSONArray("routes")?.optJSONObject(0)
+                            ?: error("Für dieses Ziel wurde keine Route gefunden.")
+                        val coordinates = route.optJSONObject("geometry")?.optJSONArray("coordinates")
+                            ?: error("Routing-Dienst hat keine Route geliefert.")
+                        if (coordinates.length() < 2) error("Für dieses Ziel wurde keine Route gefunden.")
+                        routePoints.value = List(coordinates.length()) { index ->
+                            val pair = coordinates.getJSONArray(index)
+                            GeoCoord(pair.getDouble(1), pair.getDouble(0))
+                        }
+                        val distance = route.optDouble("distance", 0.0)
+                        val minutes = (route.optDouble("duration", 0.0) / 60).toInt().coerceAtLeast(1)
+                        routeStatus.value = "Fußweg: ${if (distance >= 1000) "%.1f km".format(distance / 1000) else "${distance.toInt()} m"} · ca. $minutes Min. Nur für dich sichtbar."
+                    } catch (error: Exception) {
+                        routeStatus.value = error.message ?: "Route konnte nicht berechnet werden."
+                    }
+                }
+                return true
+            }
         }
     }
     LaunchedEffect(mapStyle) { mapView.setTileSource(mapTileSource(mapStyle)) }
@@ -167,8 +214,10 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
             }
         }
     }
-    LaunchedEffect(st, fix, minute, replayT, avatarSnapshot, chatTick) {
-        redraw(mapView, st, fix, currentServerNow, replayT, avatarSnapshot)
+    LaunchedEffect(st, fix, minute, replayT, avatarSnapshot, chatTick, routePoints.value) {
+        redraw(mapView, st, fix, currentServerNow, replayT, avatarSnapshot, routePoints.value)
+        mapView.overlays.add(routeTapOverlay)
+        mapView.invalidate()
     }
     LaunchedEffect(playing) {
         val start = st.game.startedAt ?: return@LaunchedEffect
@@ -206,6 +255,23 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.End,
             ) {
+                if (st.self.role == "runner" || st.self.role == "hunter") {
+                    SmallFloatingActionButton(onClick = {
+                        routePicking.value = true
+                        routeStatus.value = "Tippe auf die Karte, um dein persönliches Ziel zu setzen."
+                    }) { Text("Route") }
+                    if (routePoints.value.isNotEmpty()) {
+                        SmallFloatingActionButton(onClick = {
+                            routePoints.value = emptyList()
+                            routeStatus.value = ""
+                        }) { Text("Route löschen") }
+                    }
+                    if (routeStatus.value.isNotBlank()) {
+                        Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)) {
+                            Text(routeStatus.value, Modifier.padding(8.dp), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 SmallFloatingActionButton(onClick = {
                     if (!fitAll(mapView, st, fix, auto = false)) Toast.makeText(ctx, "Noch keine Positionen zu sehen.", Toast.LENGTH_SHORT).show()
                 }) { Text("⤢") }
@@ -416,6 +482,7 @@ private fun circle(m: MapView, center: GeoPoint, radius: Double, color: Int, fil
 private fun redraw(
     m: MapView, st: GameState, fix0: Loc?, serverNow: Long, replayT: Long? = null,
     avatars: Map<String, Pair<Long, Bitmap>> = emptyMap(),
+    routePoints: List<GeoCoord> = emptyList(),
 ) {
     // In der Wiederholung: nur die Route bis zum gewählten Zeitpunkt, Position = letzter Punkt davor
     val fix = if (replayT != null) null else fix0
@@ -448,10 +515,13 @@ private fun redraw(
         pickups = if (replayT != null) emptyList() else st.pickups,
         self = if (replayT != null) st.self.copy(quests = emptyList()) else st.self,
     )
-    redrawState(m, shown, fix, replayT ?: serverNow, avatars)
+    redrawState(m, shown, fix, replayT ?: serverNow, avatars, routePoints)
 }
 
-private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, avatars: Map<String, Pair<Long, Bitmap>>) {
+private fun redrawState(
+    m: MapView, st: GameState, fix: Loc?, serverNow: Long,
+    avatars: Map<String, Pair<Long, Bitmap>>, routePoints: List<GeoCoord>,
+) {
     val ctx = m.context
     val openId = m.overlays.filterIsInstance<Marker>().firstOrNull { it.isInfoWindowShown }?.id
     m.overlays.forEach { if (it is Marker) it.closeInfoWindow() }
@@ -459,6 +529,68 @@ private fun redrawState(m: MapView, st: GameState, fix: Loc?, serverNow: Long, a
     m.overlays.add(CopyrightOverlay(ctx))
     val s = st.settings
     val ended = st.game.status == "ended"
+    for (drawing in st.drawings) {
+        val color = runCatching { Color.parseColor(drawing.color) }.getOrDefault(C_HUNTER)
+        val vertices = if (drawing.points.isNotEmpty()) drawing.points else {
+            val lat = drawing.lat
+            val lng = drawing.lng
+            if (lat == null || lng == null) continue
+            val latOffset = drawing.sizeM / 111_320.0
+            val lngOffset = drawing.sizeM / maxOf(1_000.0, 111_320.0 * kotlin.math.cos(Math.toRadians(lat)))
+            if (drawing.type == "circle") {
+                List(32) { index ->
+                    val angle = index * Math.PI * 2 / 32
+                    GeoCoord(lat + latOffset * kotlin.math.sin(angle), lng + lngOffset * kotlin.math.cos(angle))
+                }
+            } else if (drawing.type == "square") {
+                listOf(
+                    GeoCoord(lat - latOffset, lng - lngOffset), GeoCoord(lat - latOffset, lng + lngOffset),
+                    GeoCoord(lat + latOffset, lng + lngOffset), GeoCoord(lat + latOffset, lng - lngOffset),
+                )
+            } else emptyList()
+        }
+        when (drawing.type) {
+            "point" -> {
+                val lat = drawing.lat ?: continue
+                val lng = drawing.lng ?: continue
+                m.overlays.add(circle(m, GeoPoint(lat, lng), 9.0, color, 18))
+            }
+            "circle", "square", "polygon" -> if (vertices.size >= 3) m.overlays.add(Polygon(m).apply {
+                points = vertices.map { GeoPoint(it.lat, it.lng) }
+                fillPaint.color = Color.argb(45, Color.red(color), Color.green(color), Color.blue(color))
+                outlinePaint.color = color
+                outlinePaint.strokeWidth = 5f
+                title = drawing.label.ifBlank { when (drawing.type) {
+                    "circle" -> "Kreis"
+                    "square" -> "Quadrat"
+                    else -> "Polygon"
+                } }
+            })
+            "freehand" -> if (vertices.size >= 2) m.overlays.add(Polyline(m).apply {
+                setPoints(vertices.map { GeoPoint(it.lat, it.lng) })
+                outlinePaint.color = color
+                outlinePaint.strokeWidth = 6f
+                title = drawing.label.ifBlank { "Freihandlinie" }
+                infoWindow = null
+            })
+        }
+    }
+    if (routePoints.size >= 2) {
+        m.overlays.add(Polyline(m).apply {
+            setPoints(routePoints.map { GeoPoint(it.lat, it.lng) })
+            outlinePaint.color = Color.rgb(20, 89, 189)
+            outlinePaint.strokeWidth = 8f
+            infoWindow = null
+        })
+        routePoints.lastOrNull()?.let { target ->
+            m.overlays.add(Marker(m).apply {
+                id = "private-route-target"
+                position = GeoPoint(target.lat, target.lng)
+                title = "Dein persönliches Routenziel"
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            })
+        }
+    }
     if (s.zoneEnabled) m.overlays.add(circle(m, GeoPoint(s.zoneLat, s.zoneLng), s.zoneRadiusM, C_ZONE, 18, dashed = true))
     if (st.gameplay.prisonZone.size >= 3) {
         m.overlays.add(Polygon(m).apply {

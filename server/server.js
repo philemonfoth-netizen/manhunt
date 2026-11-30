@@ -290,6 +290,10 @@ function sanitizeZonePolygon(value) {
       : [];
   });
 }
+function sanitizeDrawingColor(value, fallback = '#c7301f') {
+  const color = String(value || '').trim();
+  return /^#[0-9a-f]{6}$/i.test(color) ? color : fallback;
+}
 
 /* ------------------------------------------------------------------ */
 /* Datenhaltung (JSON-Datei, atomar geschrieben)                        */
@@ -303,7 +307,7 @@ db.accounts ||= {}; db.gallery ||= []; db.reports ||= [];
 for (const g of Object.values(db.games)) {
   g.settings = sanitizeSettings(g.settings, g.settings || DEFAULTS);
   g.effects ||= []; g.pickups ||= []; g.photos ||= []; g.messages ||= []; g.locations ||= []; g.chat ||= []; g.privateMessages ||= [];
-  g.callParticipants ||= {}; g.callSignals ||= [];
+  g.callParticipants ||= {}; g.callSignals ||= []; g.directCalls ||= [];
   g.hunterAlerts ||= [];
   g.cohosts ||= []; g.banned ||= [];
   for (const p of Object.values(g.players)) { migratePlayer(p); p.gameCode = g.code; }
@@ -675,7 +679,7 @@ function newGame(name, settings, owner = null) {
     code, name, status: 'lobby', createdAt: Date.now(), startedAt: null, endedAt: null,
     ownerId: owner ? owner.id : null, ownerName: owner ? owner.username : null, cohosts: [], banned: [], place: null,
     settings: sanitizeSettings(settings), players: {}, locations: [], photos: [], messages: [],
-    effects: [], pickups: [], nextPickupAt: 0, chat: [], privateMessages: [], callParticipants: {}, callSignals: [], _byPid: new Map(),
+    effects: [], pickups: [], nextPickupAt: 0, chat: [], privateMessages: [], callParticipants: {}, callSignals: [], directCalls: [], _byPid: new Map(),
   };
   save();
   return db.games[code];
@@ -1721,9 +1725,9 @@ function buildState(g, auth) {
     hunterAlerts: isAdmin || viewerRole === 'hunter' ? (g.hunterAlerts || []).slice(-20) : [],
     drawings: (g.drawings || [])
       .filter((drawing) => isAdmin || (drawing.visibility || 'hunters') === 'all' || (drawing.visibility || 'hunters') === viewerRole)
-      .map(({ id, type, lat, lng, sizeM, points, label, createdBy, createdByRole, createdAt, visibility }) => ({
+      .map(({ id, type, lat, lng, sizeM, points, label, color, createdBy, createdByRole, createdAt, visibility }) => ({
         id, type, lat, lng, sizeM, points: points?.map(({ lat: pointLat, lng: pointLng }) => ({ lat: pointLat, lng: pointLng })),
-        label, createdBy, createdByRole, createdAt, visibility: visibility || 'hunters',
+        label, color: sanitizeDrawingColor(color), createdBy, createdByRole, createdAt, visibility: visibility || 'hunters',
       })),
     self,
     players,
@@ -2646,6 +2650,129 @@ async function handleGame(req, res, url, code, rest) {
     save(); notify(g.code);
     return sendJSON(res, 201, { ok: true });
   }
+  const directCallId = rest.match(/^call\/direct\/([A-Za-z0-9]+)(?:\/(accept|decline|cancel|leave|mute|signal))?$/);
+  if (rest === 'call/direct' && m === 'GET') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Hunter-Anrufe sind gerade nicht verfügbar');
+    if (!auth.player || auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter können Einzelanrufe führen');
+    const now = Date.now();
+    g.directCalls ||= [];
+    g.directCalls = g.directCalls.filter((call) => call.expiresAt > now && call.status !== 'ended');
+    return sendJSON(res, 200, {
+      calls: g.directCalls.filter((call) => call.fromId === auth.player.id || call.toId === auth.player.id)
+        .map((call) => ({
+          id: call.id, status: call.status,
+          fromId: call.fromId, fromName: call.fromName,
+          toId: call.toId, toName: call.toName,
+          incoming: call.toId === auth.player.id,
+        })),
+    });
+  }
+  if (rest === 'call/direct' && m === 'POST') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Hunter-Anrufe sind gerade nicht verfügbar');
+    if (!auth.player || auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter können Einzelanrufe führen');
+    const b = await readJSON(req);
+    const target = g.players[String(b.targetId || '')];
+    if (!target || target.role !== 'hunter' || target.id === auth.player.id || target.caught) throw new HttpError(400, 'Bitte einen anderen aktiven Hunter auswählen');
+    g.directCalls ||= [];
+    const now = Date.now();
+    g.directCalls = g.directCalls.filter((call) => call.expiresAt > now && call.status !== 'ended');
+    if (g.directCalls.some((call) => call.status === 'active' && [call.fromId, call.toId].includes(auth.player.id))) {
+      throw new HttpError(409, 'Beende zuerst deinen aktuellen Einzelanruf');
+    }
+    if (g.directCalls.some((call) => call.status === 'active' && [call.fromId, call.toId].includes(target.id))) {
+      throw new HttpError(409, 'Der ausgewählte Hunter führt bereits einen Einzelanruf');
+    }
+    if (g.directCalls.some((call) => call.status === 'ringing' && [call.fromId, call.toId].some((id) => [auth.player.id, target.id].includes(id)))) {
+      throw new HttpError(409, 'Du oder der ausgewählte Hunter habt bereits einen offenen Anruf');
+    }
+    const call = {
+      id: rid(6), fromId: auth.player.id, fromName: auth.player.name,
+      toId: target.id, toName: target.name, status: 'ringing',
+      createdAt: now, expiresAt: now + 60000, participants: {}, signals: [],
+    };
+    g.directCalls.push(call);
+    save(); notify(g.code);
+    return sendJSON(res, 201, { id: call.id, status: call.status });
+  }
+  if (directCallId && m === 'POST') {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Hunter-Anrufe sind gerade nicht verfügbar');
+    if (!auth.player || auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter können Einzelanrufe führen');
+    g.directCalls ||= [];
+    const call = g.directCalls.find((item) => item.id === directCallId[1]);
+    if (!call || call.expiresAt <= Date.now()) throw new HttpError(404, 'Einzelanruf nicht gefunden oder abgelaufen');
+    const action = directCallId[2];
+    if (action === 'accept' || action === 'decline') {
+      if (call.toId !== auth.player.id || call.status !== 'ringing') throw new HttpError(403, 'Dieser Anruf ist nicht für dich bestimmt');
+      if (action === 'accept' && g.directCalls.some((item) => item.id !== call.id && item.status === 'active'
+        && [item.fromId, item.toId].includes(auth.player.id))) {
+        throw new HttpError(409, 'Beende zuerst deinen aktuellen Einzelanruf');
+      }
+      call.status = action === 'accept' ? 'active' : 'ended';
+      call.expiresAt = Date.now() + (action === 'accept' ? 15 * 60 * 1000 : 60000);
+      save(); notify(g.code);
+      return sendJSON(res, 200, { ok: true, status: call.status });
+    }
+    if (action === 'cancel' || action === 'leave') {
+      if (![call.fromId, call.toId].includes(auth.player.id)) throw new HttpError(403, 'Du bist nicht an diesem Anruf beteiligt');
+      call.status = 'ended'; call.expiresAt = Date.now() + 30000;
+      save(); notify(g.code);
+      return sendJSON(res, 200, { ok: true });
+    }
+    if (action === 'mute') {
+      if (call.status !== 'active' || !call.participants?.[auth.player.id]) throw new HttpError(409, 'Du bist nicht in diesem Einzelanruf');
+      const b = await readJSON(req);
+      if (typeof b.muted !== 'boolean') throw new HttpError(400, 'Ungültiger Mikrofonstatus');
+      call.participants[auth.player.id].muted = b.muted;
+      call.participants[auth.player.id].expiresAt = Date.now() + 15000;
+      notify(g.code);
+      return sendJSON(res, 200, { ok: true, muted: b.muted });
+    }
+    if (action === 'signal') {
+      if (call.status !== 'active' || !call.participants?.[auth.player.id]) throw new HttpError(409, 'Du bist nicht in diesem Einzelanruf');
+      const b = await readJSON(req);
+      const targetId = call.fromId === auth.player.id ? call.toId : call.fromId;
+      if (!['offer', 'answer', 'candidate'].includes(b.type) || b.targetId !== targetId) throw new HttpError(400, 'Ungültiges Anruf-Signal');
+      if (b.data == null || JSON.stringify(b.data).length > 100000) throw new HttpError(400, 'Ungültige Signalisierungsdaten');
+      call.signals ||= [];
+      call.signals.push({ id: rid(6), senderId: auth.player.id, targetId, type: b.type, data: b.data, expiresAt: Date.now() + 30000 });
+      if (call.signals.length > 100) call.signals.splice(0, call.signals.length - 100);
+      notify(g.code);
+      return sendJSON(res, 201, { ok: true });
+    }
+    throw new HttpError(404, 'Anrufaktion nicht gefunden');
+  }
+  if (directCallId && m === 'GET' && !directCallId[2]) {
+    if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Hunter-Anrufe sind gerade nicht verfügbar');
+    if (!auth.player || auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter können Einzelanrufe führen');
+    const call = (g.directCalls || []).find((item) => item.id === directCallId[1]);
+    if (!call || call.expiresAt <= Date.now()) throw new HttpError(404, 'Einzelanruf nicht gefunden oder abgelaufen');
+    if (call.status !== 'active' || ![call.fromId, call.toId].includes(auth.player.id)) throw new HttpError(409, 'Der Einzelanruf ist noch nicht angenommen');
+    const peer = g.players[call.fromId === auth.player.id ? call.toId : call.fromId];
+    if (!peer || peer.role !== 'hunter') throw new HttpError(409, 'Der andere Hunter ist nicht mehr verfügbar');
+    call.expiresAt = Date.now() + 15 * 60 * 1000;
+    call.participants ||= {};
+    for (const [id, participant] of Object.entries(call.participants)) if (participant.expiresAt <= Date.now()) delete call.participants[id];
+    const account = db.accounts[auth.player.accountId];
+    call.participants[auth.player.id] = {
+      id: auth.player.id, name: auth.player.name, avatar: account?.avatar || null, role: 'hunter',
+      muted: !!call.participants[auth.player.id]?.muted, expiresAt: Date.now() + 15000,
+    };
+    call.signals ||= [];
+    call.signals = call.signals.filter((signal) => signal.expiresAt > Date.now());
+    const signals = call.signals.filter((signal) => signal.targetId === auth.player.id);
+    const consumed = new Set(signals.map((signal) => signal.id));
+    call.signals = call.signals.filter((signal) => !consumed.has(signal.id));
+    const peerId = peer.id;
+    const participants = Object.values(call.participants).map(({ id, name, avatar, role, muted }) => ({ id, name, avatar, role, muted }));
+    if (!call.participants[peerId]) participants.push({
+      id: peer.id, name: peer.name, avatar: db.accounts[peer.accountId]?.avatar || null, role: 'hunter', muted: false,
+    });
+    return sendJSON(res, 200, {
+      selfId: auth.player.id,
+      participants,
+      signals, iceServers: WEBRTC_ICE_SERVERS,
+    });
+  }
   if (rest === 'call' && m === 'GET') {
     if (!g.settings.hunterCallEnabled || g.status !== 'running') throw new HttpError(409, 'Der Hunter-Gruppenanruf ist nicht verfügbar');
     if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen am Anruf teilnehmen');
@@ -2724,13 +2851,19 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'drawings' && m === 'POST') {
     if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen einzeichnen');
     const b = await readJSON(req);
-    if (!['point', 'circle', 'square', 'freehand'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
+    if (!['point', 'circle', 'square', 'freehand', 'polygon'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
+    if (b.color !== undefined && !/^#[0-9a-f]{6}$/i.test(String(b.color))) throw new HttpError(400, 'Ungültige Markierungsfarbe');
     const visibility = auth.admin ? (b.visibility || 'all') : 'hunters';
     if (!['all', 'hunter', 'runner'].includes(visibility)) throw new HttpError(400, 'Ungültige Sichtbarkeit der Kartenmarkierung');
     let drawing;
-    if (b.type === 'freehand') {
-      if (!Array.isArray(b.points) || b.points.length < 2 || b.points.length > 500) throw new HttpError(400, 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+    if (b.type === 'freehand' || b.type === 'polygon') {
+      const minPoints = b.type === 'polygon' ? 3 : 2;
+      const maxPoints = b.type === 'polygon' ? 100 : 500;
+      if (!Array.isArray(b.points) || b.points.length < minPoints || b.points.length > maxPoints) {
+        throw new HttpError(400, b.type === 'polygon' ? 'Ein Polygon braucht 3 bis 100 Punkte' : 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+      }
       drawing = { type: 'freehand', points: b.points.map((point) => parseLoc(point)) };
+      if (b.type === 'polygon') drawing.type = 'polygon';
     } else {
       const { lat, lng } = parseLoc(b);
       if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
@@ -2743,6 +2876,7 @@ async function handleGame(req, res, url, code, rest) {
     Object.assign(drawing, {
       id: rid(4),
       label: String(b.label || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60),
+      color: sanitizeDrawingColor(b.color),
       createdBy: auth.admin ? 'Spielleitung' : auth.player.name,
       createdByRole: auth.admin ? 'admin' : 'hunter', visibility, createdAt: Date.now(),
     });
@@ -2760,11 +2894,23 @@ async function handleGame(req, res, url, code, rest) {
       throw new HttpError(403, 'Nur die Spielleitung darf diese Kartenmarkierung bearbeiten');
     }
     const b = await readJSON(req);
-    if (drawing.type === 'freehand') {
+    if (b.color !== undefined && !/^#[0-9a-f]{6}$/i.test(String(b.color))) throw new HttpError(400, 'Ungültige Markierungsfarbe');
+    if (drawing.type === 'freehand' || drawing.type === 'polygon') {
       if (b.points !== undefined) {
-        if (!Array.isArray(b.points) || b.points.length < 2 || b.points.length > 500) throw new HttpError(400, 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+        const minPoints = drawing.type === 'polygon' ? 3 : 2;
+        const maxPoints = drawing.type === 'polygon' ? 100 : 500;
+        if (!Array.isArray(b.points) || b.points.length < minPoints || b.points.length > maxPoints) {
+          throw new HttpError(400, drawing.type === 'polygon' ? 'Ein Polygon braucht 3 bis 100 Punkte' : 'Eine Freihandlinie braucht 2 bis 500 Punkte');
+        }
         drawing.points = b.points.map((point) => parseLoc(point));
       }
+    } else if (b.points !== undefined) {
+      if (!Array.isArray(b.points) || b.points.length < 3 || b.points.length > 100) throw new HttpError(400, 'Ein Polygon braucht 3 bis 100 Punkte');
+      drawing.type = 'polygon';
+      drawing.points = b.points.map((point) => parseLoc(point));
+      delete drawing.lat;
+      delete drawing.lng;
+      delete drawing.sizeM;
       if (b.lat !== undefined || b.lng !== undefined) {
         const { lat, lng } = parseLoc({ lat: b.lat, lng: b.lng });
         const anchor = drawing.points[0];
@@ -2784,6 +2930,8 @@ async function handleGame(req, res, url, code, rest) {
         drawing.sizeM = Math.round(Number(b.sizeM));
       }
     }
+    if (b.color !== undefined) drawing.color = sanitizeDrawingColor(b.color);
+    if (b.label !== undefined) drawing.label = String(b.label || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60);
     save(); notify(g.code);
     return sendJSON(res, 200, drawing);
   }

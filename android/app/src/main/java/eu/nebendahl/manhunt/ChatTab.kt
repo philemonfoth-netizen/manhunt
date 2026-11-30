@@ -153,14 +153,35 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
         HunterCallSessions.get(context, st.game.code, token, st.self.role == "admin")
     }
     val admin = st.self.role == "admin"
+    var pendingDirectId by remember { mutableStateOf<String?>(null) }
+    var directCallError by remember { mutableStateOf<String?>(null) }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) scope.launch { runCatching { call.join() }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
+        val directId = pendingDirectId
+        pendingDirectId = null
+        if (granted) scope.launch { runCatching { call.join(directId) }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
         else Toast.makeText(context, "Für den Gruppenanruf wird Mikrofonzugriff benötigt.", Toast.LENGTH_LONG).show()
+    }
+    LaunchedEffect(call, admin, call.joined, st.game.status) {
+        if (!admin && !call.joined && st.game.status == "running") {
+            while (!call.joined) {
+                try { call.refreshDirectCalls(); directCallError = null }
+                catch (error: Exception) { directCallError = error.message ?: "Einzelanrufe konnten nicht geladen werden." }
+                delay(2500)
+            }
+        }
+    }
+    fun joinAudioCall(directId: String? = null) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            scope.launch { runCatching { call.join(directId) }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
+        } else {
+            pendingDirectId = directId
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
     Card(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("📞 Hunter-Gruppenanruf", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                Text(if (call.joined && call.activeCallIsDirect) "📞 Hunter-Einzelanruf" else "📞 Hunter-Gruppenanruf", Modifier.weight(1f), fontWeight = FontWeight.Bold)
                 if (call.joined) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (!admin) TextButton(onClick = {
@@ -172,11 +193,9 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
                         TextButton(onClick = { scope.launch { call.leave() } }) { Text("Verlassen") }
                     }
                 } else {
-                    Button(onClick = {
-                        if (admin || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            scope.launch { runCatching { call.join() }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } }
-                        } else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }) { Text(if (admin) "Zuhören" else "Beitreten") }
+                    Button(onClick = { if (admin) scope.launch { runCatching { call.join() }.onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() } } else joinAudioCall() }) {
+                        Text(if (admin) "Zuhören" else "Gruppenanruf beitreten")
+                    }
                 }
             }
             Text(
@@ -185,6 +204,46 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             call.error?.let { Text("Anruf: $it", color = MaterialTheme.colorScheme.error) }
+            if (!admin && !call.joined) {
+                Text("Einzelanrufe (separat vom Gruppenanruf)", fontWeight = FontWeight.Bold)
+                directCallError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                val directCalls = call.directCalls.value
+                directCalls.forEach { direct ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            when {
+                                direct.incoming && direct.status == "ringing" -> "${direct.fromName} ruft dich an"
+                                direct.status == "ringing" -> "Rufe ${direct.toName} an …"
+                                else -> "Einzelanruf mit ${if (direct.incoming) direct.fromName else direct.toName} bereit"
+                            },
+                            Modifier.weight(1f),
+                        )
+                        if (direct.incoming && direct.status == "ringing") {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    try { call.respondDirectCall(direct.id, "accept"); joinAudioCall(direct.id) }
+                                    catch (error: Exception) { Toast.makeText(context, error.message, Toast.LENGTH_LONG).show() }
+                                }
+                            }) { Text("Annehmen") }
+                            TextButton(onClick = { scope.launch { runCatching { call.respondDirectCall(direct.id, "decline") } } }) { Text("Ablehnen") }
+                        } else if (direct.status == "ringing") {
+                            TextButton(onClick = { scope.launch { runCatching { call.respondDirectCall(direct.id, "cancel") } } }) { Text("Abbrechen") }
+                        } else if (direct.status == "active") {
+                            TextButton(onClick = { joinAudioCall(direct.id) }) { Text("Verbinden") }
+                        }
+                    }
+                }
+                if (directCalls.isEmpty()) {
+                    st.players.filter { it.role == "hunter" && it.id != st.self.id && !it.caught }.forEach { hunter ->
+                        TextButton(onClick = {
+                            scope.launch {
+                                try { call.startDirectCall(hunter.id); directCallError = null }
+                                catch (error: Exception) { directCallError = error.message ?: "Einzelanruf konnte nicht gestartet werden." }
+                            }
+                        }) { Text("📞 ${hunter.name} anrufen") }
+                    }
+                }
+            }
             val visibleParticipants = call.participants.value.filter { it.role != "admin" }
             if (visibleParticipants.isNotEmpty()) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
