@@ -2212,7 +2212,7 @@
     $('#tab-players').replaceChildren(card('', h('h3', {}, `Spieler (${S.players.length})`), S.players.length ? h('ul', { class: 'plist' }, rows) : h('p', { class: 'muted' }, 'Noch niemand beigetreten. Teile den Link mit deinen Mitspielern.')));
     updateClocks();
   }
-  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '👏', '🤩', '👎', '🖕', '🙊'];
+  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '👏', '🤩', '👎', '🥰', '🎉', '💯', '🤔', '😢', '🙏', '🖕', '🙊'];
   const reactionText = (r) => Object.entries(r || {}).sort((a, b) => b[1] - a[1]).map(([e, n]) => `${e}${n > 1 ? n : ''}`).join(' ');
   function renderPhotos() {
     syncPhotosTab();
@@ -2266,17 +2266,31 @@
     const box = $('#lbReact'); if (!box) return;
     const own = ph.pid === me().id;
     const canReact = !own && (me().role === 'runner' || me().role === 'hunter' || me().role === 'spectator');
+    const react = async (emoji) => {
+      try {
+        const r = await api(`/api/g/${CODE}/photo/${ph.id}/react`, { method: 'POST', token: TOKEN, body: { emoji } });
+        ph.myReaction = r.reaction; refresh();
+      } catch (error) { toast(error.message); }
+    };
+    const customEmoji = h('input', {
+      class: 'photo-emoji-input', type: 'text', maxlength: '16', placeholder: '😀', 'aria-label': 'Eigenes Emoji eingeben',
+      onkeydown: (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); const emoji = event.currentTarget.value.trim(); if (emoji) react(emoji); }
+      },
+    });
     box.replaceChildren(
       h('div', { class: 'reacts' }, reactionText(ph.reactions) || (own ? 'Noch keine Reaktionen auf dein Foto.' : '')),
       canReact ? h('div', { class: 'reactbar' }, REACTIONS.map((e) => h('button', {
         class: ph.myReaction === e ? 'on' : '', 'aria-label': `Reagieren mit ${e}`,
-        onclick: async () => {
-          try {
-            const r = await api(`/api/g/${CODE}/photo/${ph.id}/react`, { method: 'POST', token: TOKEN, body: { emoji: e } });
-            ph.myReaction = r.reaction; refresh();
-          } catch (x) { toast(x.message); }
-        },
+        onclick: () => react(e),
       }, e))) : null,
+      canReact ? h('div', { class: 'photo-custom-reaction' },
+        customEmoji,
+        h('button', { class: 'btn small light', type: 'button', onclick: () => {
+          const emoji = customEmoji.value.trim();
+          if (!emoji) { toast('Gib ein Emoji ein.'); return; }
+          react(emoji);
+        } }, 'Emoji senden')) : null,
       !own && me().role !== 'admin' ? h('button', { class: 'btn small light', onclick: async () => {
         const rep = MH.askReport('Foto'); if (!rep) return;
         try { await api(`/api/g/${CODE}/photo/${ph.id}/report`, { method: 'POST', token: TOKEN, body: rep }); toast('Danke, die Admins schauen sich das an.'); } catch (x) { toast(x.message); }

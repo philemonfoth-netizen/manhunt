@@ -25,8 +25,14 @@ const GALLERY_DIR = path.join(DATA_DIR, 'gallery');
 const AVATAR_DIR = path.join(DATA_DIR, 'avatars');     // Profilbilder (Issue #7)
 const SHOWCASE_DIR = path.join(DATA_DIR, 'showcase');  // Fotos, die man auf dem eigenen Profil ausstellt (Issue #8)
 const MAX_SHOWCASE = 24;
-/** Erlaubte Reaktionen auf Fotos (Issue #6) */
-const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '👏', '🤩', '👎'];
+/** Accept exactly one emoji grapheme, including flags and composed emoji sequences. */
+function isEmojiReaction(value) {
+  if (typeof value !== 'string' || value.length > 32) return false;
+  const emoji = value.trim();
+  if (!emoji || [...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(emoji)].length !== 1) return false;
+  return /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(emoji)
+    || /^[#*0-9]\uFE0F?\u20E3$/u.test(emoji);
+}
 const DB_FILE = path.join(DATA_DIR, 'db.json'); // altes Format, wird beim Start übernommen
 const SQLITE_FILE = path.join(DATA_DIR, 'manhunt.sqlite');
 const VOICE_DIR = path.join(DATA_DIR, 'voice');
@@ -3242,7 +3248,7 @@ async function handleGame(req, res, url, code, rest) {
     if (photo.pid === pl.id) throw new HttpError(409, 'Auf eigene Fotos kannst du nicht reagieren');
     const b = await readJSON(req);
     const emoji = b.emoji ? String(b.emoji) : '';
-    if (emoji && !REACTIONS.includes(emoji)) throw new HttpError(400, 'Diese Reaktion gibt es nicht');
+    if (emoji && !isEmojiReaction(emoji)) throw new HttpError(400, 'Bitte wähle genau ein Emoji als Reaktion');
     photo.reactions ||= {};
     const before = photo.reactions[pl.id];
     if (!emoji || before === emoji) delete photo.reactions[pl.id]; else photo.reactions[pl.id] = emoji;

@@ -529,7 +529,13 @@ ok(st.photos[0].reactions['🔥'] === 1 && st.self.inbox.some((x) => x.text.incl
 r = await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rR.token, body: { emoji: '❤️' } });
 ok(r.http === 409, 'Keine Reaktion auf eigene Fotos');
 r = await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rH.token, body: { emoji: '💩' } });
-ok(r.http === 400, 'Nur erlaubte Emojis');
+ok(r.reaction === '💩', 'Eigene Emoji-Reaktion wird akzeptiert');
+r = await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rH.token, body: { emoji: '🧑‍🚀' } });
+ok(r.reaction === '🧑‍🚀', 'Zusammengesetzte Emoji-Reaktion wird akzeptiert');
+r = await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rH.token, body: { emoji: 'kein Emoji' } });
+ok(r.http === 400, 'Text wird als Reaktion abgelehnt');
+r = await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rH.token, body: { emoji: '😀😎' } });
+ok(r.http === 400, 'Mehrere Emoji werden als eine Reaktion abgelehnt');
 await api(`/api/g/${gr.code}/photo/${phId}/react`, { token: rH.token, body: { emoji: '🔥' } });
 st = await api(`/api/g/${gr.code}/state`, { token: rH.token });
 ok(!st.photos[0].reactions['🔥'] && st.photos[0].myReaction === null, 'Gleiches Emoji nochmal = Reaktion entfernt');

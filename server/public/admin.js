@@ -2,8 +2,24 @@
 (() => {
   const { $, h, api, toast, clock } = MH;
   const KEY = 'manhunt:admin';
+  const DARK_MODE_KEY = 'manhunt:dark-mode';
   let token = localStorage.getItem(KEY);
   let CAT = null; // Katalog: abilities, quests, defaults, superAdmin, storage
+  function setDarkMode(enabled) {
+    document.documentElement.classList.toggle('theme-dark', enabled);
+    localStorage.setItem(DARK_MODE_KEY, enabled ? '1' : '0');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = enabled ? '#0a110d' : '#14201a';
+    const button = $('#themeToggle');
+    button.textContent = enabled ? '☀️' : '🌙';
+    button.title = enabled ? 'Helles Design einschalten' : 'Darkmode einschalten';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(enabled));
+  }
+  setDarkMode(localStorage.getItem(DARK_MODE_KEY) === '1');
+  $('#themeToggle').addEventListener('click', () => {
+    setDarkMode(!document.documentElement.classList.contains('theme-dark'));
+  });
   const isSuper = () => !!(CAT && CAT.superAdmin);
   const fmtBytes = (b) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
   /** Speicherkontingent anzeigen (normale Accounts) */
