@@ -110,25 +110,61 @@ marks = await api(`/api/g/${C}/state`, { token: S.token });
 ok(marks.drawings.length === 1 && marks.drawings[0].id === allMark.id, 'Zuschauer sehen allgemeine, aber keine Team-Markierungen');
 marks = await api(`/api/g/${C}/state`, { token: T });
 ok(marks.drawings.length === 7, 'Spielleitung sieht Markierungen aller Sichtbarkeiten');
+mark = await api(`/api/g/${C}/drawings`, { token: H.token, body: {
+  type: 'text', lat: 52.51, lng: 13.41, color: '#2277cc', text: 'Sammelpunkt A',
+} });
+ok(mark.http === 201 && mark.type === 'text' && mark.text === 'Sammelpunkt A' && mark.visibility === 'hunter',
+  'Hunter können farbige Texte auf der Karte platzieren');
+mark = await api(`/api/g/${C}/drawings/${mark.id}`, { method: 'PATCH', token: H.token, body: { text: 'Sammelpunkt B' } });
+ok(mark.text === 'Sammelpunkt B', 'Kartentexte lassen sich bearbeiten');
+ok((await api(`/api/g/${C}/state`, { token: H.token })).drawings.some((drawing) => drawing.type === 'text' && drawing.text === 'Sammelpunkt B'),
+  'Kartentext wird für berechtigte Spieler auf der Karte bereitgestellt');
+ok((await api(`/api/g/${C}/drawings`, { token: H.token, body: { type: 'text', lat: 52.5, lng: 13.4, text: '' } })).http === 400,
+  'Leere Kartentexte werden abgelehnt');
 await api(`/api/admin/games/${C}/start`, { token: T, body: {} });
 await api(`/api/g/${C}/location`, { token: R.token, body: { lat: 52.501, lng: 13.401, acc: 6 } });
 await api(`/api/g/${C}/location`, { token: H.token, body: { lat: 52.502, lng: 13.402, acc: 6 } });
 let privateMsg = await api(`/api/g/${C}/private-chat`, { token: R.token, body: { text: 'Bitte Rückruf' } });
 ok(privateMsg.http === 201, 'Spieler kann privat an die Spielleitung schreiben');
 let privateState = await api(`/api/g/${C}/state`, { token: T });
+const incomingPrivate = privateState.privateMessages.find((message) => message.playerId === R.id && message.text === 'Bitte Rückruf');
 ok(privateState.privateMessages.some((message) => message.playerId === R.id && message.text === 'Bitte Rückruf'
   && message.position?.lat === 52.501 && message.playerName === 'Rita'), 'Spielleitung sieht private Spielernachricht samt Kartenposition und Absenderzuordnung');
+ok(incomingPrivate.receipt === undefined && !('audience' in incomingPrivate) && !('readBy' in incomingPrivate),
+  'Private Empfangsdaten bleiben für Nicht-Absender verborgen');
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: T, body: { deliveredPrivate: [incomingPrivate.id] } });
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: T, body: { readPrivate: [incomingPrivate.id] } });
+privateState = await api(`/api/g/${C}/state`, { token: R.token });
+ok(privateState.privateMessages.find((message) => message.id === incomingPrivate.id).receipt?.read === 1
+  && privateState.privateMessages.find((message) => message.id === incomingPrivate.id).receipt.readAt > 0,
+  'Private Nachricht zeigt Zustellung und Lesen durch die Spielleitung');
 privateState = await api(`/api/g/${C}/state`, { token: R2.token });
 ok(!privateState.privateMessages.some((message) => message.playerId === R.id || message.position), 'Andere Spieler sehen weder private Nachrichten noch deren Kartenpositionen');
 ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Ich melde mich' } })).http === 201, 'Spielleitung kann privat auf einen Spieler antworten');
 ok((await api(`/api/g/${C}/private-chat`, { token: T, body: { playerId: R.id, text: 'Unbefugt', senderRole: 'hunter' } })).http === 201
   && (await api(`/api/g/${C}/state`, { token: T })).privateMessages.some((message) => message.text === 'Unbefugt' && message.senderRole === 'admin'), 'Server ignoriert vom Client vorgetäuschte Rollen und nutzt Admin-Absender');
+privateState = await api(`/api/g/${C}/state`, { token: R.token });
+const reply = privateState.privateMessages.find((message) => message.text === 'Ich melde mich');
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: R.token, body: { deliveredPrivate: [reply.id], readPrivate: [reply.id] } });
+privateState = await api(`/api/g/${C}/state`, { token: T });
+ok(privateState.privateMessages.find((message) => message.id === reply.id).receipt?.read === 1,
+  'Spielleitung sieht den Lesestatus einer privaten Antwort');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Runner-Ansage', channel: 'runner' } })).http === 201, 'Spielleitung kann in den Runner-Chat schreiben');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Hunter-Ansage', channel: 'hunter' } })).http === 201, 'Spielleitung kann in den Hunter-Chat schreiben');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Ansage an alle', channel: 'all' } })).http === 201, 'Spielleitung kann in den Chat für alle schreiben');
 const adminChatState = await api(`/api/g/${C}/state`, { token: T });
 ok(['Runner-Chat', 'Hunter-Chat', 'Alle-Chat'].every((source) => adminChatState.chat.some((message) => message.sourceLabel === source))
   && adminChatState.chat.filter((message) => message.senderRole === 'admin').length === 3, 'Spielleitung liest alle Teamkanäle live mit eindeutiger Chat-Herkunft');
+const runnerAnnouncement = adminChatState.chat.find((message) => message.text === 'Runner-Ansage');
+ok(runnerAnnouncement.receipt?.total === 2 && runnerAnnouncement.receipt.delivered === 0,
+  'Gruppennachrichten erfassen die Empfänger zum Versandzeitpunkt');
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: R.token, body: { deliveredChat: [runnerAnnouncement.id] } });
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: R2.token, body: { readChat: [runnerAnnouncement.id] } });
+await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: H.token, body: { readChat: [runnerAnnouncement.id] } });
+const updatedAdminChat = await api(`/api/g/${C}/state`, { token: T });
+const runnerReceipt = updatedAdminChat.chat.find((message) => message.id === runnerAnnouncement.id).receipt;
+ok(runnerReceipt.delivered === 2 && runnerReceipt.read === 1 && runnerReceipt.total === 2 && runnerReceipt.readAt > 0,
+  'Gruppenstatus zählt Zustellung und Lesen nur bei vorgesehenen Empfängern');
 ok((await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Hunter-Ansage')
   && !(await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Runner-Ansage'), 'Admin-Teamnachrichten erreichen nur den ausgewählten Teamchat');
 ok((await api(`/api/g/${C}/state`, { token: R.token })).chat.some((message) => message.text === 'Ansage an alle')
@@ -245,7 +281,8 @@ ok(st.game.status === 'running' && st.players.find((p) => p.name === 'Rita').loc
 ok(st.settings.zonePolygon.length === 3 && !st.players.find((p) => p.name === 'Rita').outside, 'Gezeichneter Spielbereich wird gespeichert und für Runner ausgewertet');
 ok(st.settings.recordTrail === true, 'Wegerfassungseinstellung wird gespeichert');
 marks = await api(`/api/g/${C}/state`, { token: H.token });
-ok(marks.drawings.length === 6 && marks.drawings.some((drawing) => drawing.label === 'Sammelbereich' && drawing.color === '#33aa55'),
+ok(marks.drawings.length === 7 && marks.drawings.some((drawing) => drawing.label === 'Sammelbereich' && drawing.color === '#33aa55')
+  && marks.drawings.some((drawing) => drawing.type === 'text' && drawing.text === 'Sammelpunkt B'),
   'Hunter-Kartenmarkierungen einschließlich Polygonfarbe überleben einen Neustart und bleiben gefiltert');
 ok(fs.existsSync(path.join(DATA, 'manhunt.sqlite')), 'Datenbank-Datei manhunt.sqlite angelegt');
 
@@ -433,6 +470,9 @@ ok(r.http === 403 && /verschenken/.test(r.error), 'Verschenken ist standardmäß
 await api(`/api/admin/games/${ga.code}`, { method: 'PATCH', token: pwToken, body: { settings: { adminGiftsEnabled: true } } });
 r = await api(`/api/admin/games/${ga.code}/give`, { token: pwToken, body: { playerId: aH.id, ability: 'radar' } });
 ok(r.code === ga.code, 'Eingeschaltet: unbeteiligte Spielleitung kann verschenken');
+r = await api(`/api/admin/games/${ga.code}/give`, { token: pwToken, body: { playerId: aP.id, ability: 'photoJoker' } });
+const jokerState = await api(`/api/g/${ga.code}/state`, { token: aP.token });
+ok(r.code === ga.code && jokerState.self.abilities.some((ability) => ability.key === 'photoJoker'), 'Spielleitung kann Fotojoker an Runner verschenken');
 const list = await api('/api/admin/games', { token: T });
 ok(list.games.find((x) => x.code === ga.code).youPlay === true, 'Spieleliste zeigt „du spielst mit“');
 

@@ -28,6 +28,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Läuft im Vordergrund, solange man in einem Spiel ist: sendet den Standort im Intervall der Spielleitung
@@ -71,6 +72,7 @@ class TrackingService : Service() {
     private var seenPhotos: MutableSet<String>? = null
     private var seenInbox: MutableSet<String>? = null
     private var seenChat: MutableSet<String>? = null
+    private val seenDirectCallIds = mutableSetOf<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,6 +103,33 @@ class TrackingService : Service() {
             while (isActive) {
                 delay(15_000)
                 reminderTick()
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                val st = GameRepository.state.value
+                val session = GameRepository.session.value
+                if (st?.game?.status == "running" && st.settings.hunterCallEnabled && st.self.role == "hunter" && session != null) {
+                    try {
+                        val calls = withContext(Dispatchers.IO) { Api.directCalls(session.code, session.token).optJSONArray("calls") }
+                        val ringing = calls?.let { values ->
+                            List(values.length()) { index -> values.getJSONObject(index) }
+                                .filter { it.optBoolean("incoming") && it.optString("status") == "ringing" }
+                        }.orEmpty()
+                        for (call in ringing) {
+                            val id = call.optString("id")
+                            if (id.isNotBlank() && seenDirectCallIds.add(id)) Notif.callIncoming(this@TrackingService, call.optString("fromName"))
+                        }
+                        if (seenDirectCallIds.any { id -> ringing.none { it.optString("id") == id } }) Notif.clearCall(this@TrackingService)
+                        seenDirectCallIds.retainAll(ringing.map { it.optString("id") }.toSet())
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Eingehende Hunter-Anrufe konnten nicht geprüft werden", error)
+                    }
+                } else if (seenDirectCallIds.isNotEmpty()) {
+                    seenDirectCallIds.clear()
+                    Notif.clearCall(this@TrackingService)
+                }
+                delay(3_000)
             }
         }
     }

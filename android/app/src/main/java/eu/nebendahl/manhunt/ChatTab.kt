@@ -17,6 +17,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,6 +26,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -59,6 +63,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -120,25 +126,123 @@ private class VoiceRecorder(private val ctx: Context) {
 @Composable
 fun ChatTab(st: GameState, tokenOverride: String? = null) {
     val admin = st.self.role == "admin"
-    var mode by rememberSaveable { mutableStateOf(if (admin || st.settings.chatEnabled) "chat" else "news") }
+    val initialView = if (admin || st.settings.chatEnabled) "team" else "news"
+    var selectedView by rememberSaveable(st.game.code) { mutableStateOf(initialView) }
+    var sidebarExpanded by rememberSaveable(st.game.code) { mutableStateOf(true) }
+    var sidebarIconsOnly by rememberSaveable(st.game.code) { mutableStateOf(false) }
+    var sidebarWidth by rememberSaveable(st.game.code) { mutableStateOf(196) }
     val ctx = LocalContext.current
-    LaunchedEffect(mode) { if (mode == "chat" || mode == "all") Notif.clearChat(ctx) }
-    Column(Modifier.fillMaxSize()) {
-        if (st.settings.hunterCallEnabled && st.game.status == "running" && (st.self.role == "hunter" || st.self.role == "admin")) {
-            HunterCallPanel(st, tokenOverride)
+    LaunchedEffect(selectedView) { if (selectedView == "team" || selectedView == "all") Notif.clearChat(ctx) }
+    val privateViews = if (admin) st.players.sortedBy { it.name }.map { "private:${it.id}" to "🔒 ${it.name}" }
+        else listOf("private" to "🔒 Spielleitung")
+    val views = buildList {
+        if (st.settings.chatEnabled || admin) add("team" to if (admin) "💬 Alle Chats" else "💬 Team")
+        if (!admin && st.settings.chatEnabled && st.settings.allChatEnabled) add("all" to "🌍 Alle")
+        addAll(privateViews)
+        if (st.settings.hunterCallEnabled && st.game.status == "running" && (st.self.role == "hunter" || admin)) add("call" to "📞 Hunter-Call")
+        add("news" to "📣 Meldungen")
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val sidebarActualWidth = when {
+            !sidebarExpanded -> 58.dp
+            sidebarIconsOnly -> 72.dp
+            else -> minOf(sidebarWidth.dp, (maxWidth - 176.dp).coerceAtLeast(72.dp))
         }
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (st.settings.chatEnabled || admin) FilterChip(selected = mode == "chat", onClick = { mode = "chat" }, label = { Text(if (admin) "💬 Chats" else "💬 Team") })
-            if (st.settings.chatEnabled && st.settings.allChatEnabled) FilterChip(selected = mode == "all", onClick = { mode = "all" }, label = { Text("🌍 Alle") })
-            FilterChip(selected = mode == "private", onClick = { mode = "private" }, label = { Text("🔒 Privat") })
-            FilterChip(selected = mode == "news", onClick = { mode = "news" }, label = { Text("📣 Meldungen") })
-        }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                mode == "chat" && (st.settings.chatEnabled || admin) -> TeamChat(st, "team", tokenOverride)
-                mode == "all" && st.settings.chatEnabled && st.settings.allChatEnabled -> TeamChat(st, "all", tokenOverride)
-                mode == "private" -> PrivateChat(st, tokenOverride)
-                else -> MessagesList(st)
+        Row(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.width(sidebarActualWidth)
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (sidebarExpanded) {
+                        if (!sidebarIconsOnly && sidebarActualWidth >= 176.dp) {
+                            Text("Chats", Modifier.padding(start = 8.dp), fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                        Row {
+                            if (!sidebarIconsOnly) {
+                                Surface(
+                                    onClick = { sidebarWidth = (sidebarWidth - 24).coerceAtLeast(148) },
+                                    modifier = Modifier.size(30.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("−") } }
+                                Surface(
+                                    onClick = { sidebarWidth = (sidebarWidth + 24).coerceAtMost(280) },
+                                    modifier = Modifier.size(30.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("+") } }
+                            }
+                            Surface(
+                                onClick = { sidebarIconsOnly = !sidebarIconsOnly },
+                                modifier = Modifier.size(30.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                            ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(if (sidebarIconsOnly) "Aa" else "☷") } }
+                            Surface(
+                                onClick = { sidebarExpanded = false },
+                                modifier = Modifier.size(30.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                            ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("‹") } }
+                        }
+                    } else {
+                        Surface(
+                            onClick = { sidebarExpanded = true },
+                            modifier = Modifier.size(30.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                        ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("›") } }
+                    }
+                }
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    items(views, key = { it.first }) { (view, label) ->
+                        val displayIcon = label.substringBefore(' ')
+                        val title = label.substringAfter(' ', label)
+                        val icon = if (view.startsWith("private:")) title.firstOrNull()?.uppercase() ?: "🔒" else displayIcon
+                        Surface(
+                            onClick = {
+                                selectedView = view
+                                if (view == "team" || view == "all") Notif.clearChat(ctx)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selectedView == view) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                        ) {
+                            Text(
+                                if (sidebarExpanded && !sidebarIconsOnly) "$displayIcon  $title" else icon,
+                                Modifier
+                                    .semantics { contentDescription = title }
+                                    .padding(horizontal = if (sidebarIconsOnly || !sidebarExpanded) 6.dp else 10.dp, vertical = 12.dp),
+                                maxLines = 1,
+                                fontWeight = if (selectedView == view) FontWeight.Bold else FontWeight.Normal,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+            }
+            Box(Modifier.width(1.dp).fillMaxSize().background(MaterialTheme.colorScheme.outlineVariant))
+            Box(Modifier.weight(1f).fillMaxSize()) {
+                when {
+                    selectedView == "team" && (st.settings.chatEnabled || admin) -> TeamChat(st, "team", tokenOverride)
+                    selectedView == "all" && st.settings.chatEnabled && st.settings.allChatEnabled -> TeamChat(st, "all", tokenOverride)
+                    selectedView == "private" -> PrivateChat(st, tokenOverride)
+                    selectedView.startsWith("private:") -> PrivateChat(st, tokenOverride, selectedView.removePrefix("private:"))
+                    selectedView == "call" && st.settings.hunterCallEnabled -> Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    ) { HunterCallPanel(st, tokenOverride) }
+                    else -> MessagesList(st)
+                }
             }
         }
     }
@@ -155,6 +259,7 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
     val admin = st.self.role == "admin"
     var pendingDirectId by remember { mutableStateOf<String?>(null) }
     var directCallError by remember { mutableStateOf<String?>(null) }
+    var seenDirectCallIds by remember { mutableStateOf(emptySet<String>()) }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val directId = pendingDirectId
         pendingDirectId = null
@@ -169,6 +274,15 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
                 delay(2500)
             }
         }
+    }
+    LaunchedEffect(call.directCalls.value, admin) {
+        if (admin) return@LaunchedEffect
+        val activeIncoming = call.directCalls.value.filter { it.incoming && it.status == "ringing" }
+        val newIncoming = activeIncoming.filter { it.id !in seenDirectCallIds }
+        newIncoming.forEach { Notif.callIncoming(context, it.fromName) }
+        val noLongerRinging = call.directCalls.value.filter { it.id in seenDirectCallIds && it.status != "ringing" }
+        if (noLongerRinging.isNotEmpty()) Notif.clearCall(context)
+        seenDirectCallIds = seenDirectCallIds + call.directCalls.value.map { it.id }
     }
     fun joinAudioCall(directId: String? = null) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -221,11 +335,11 @@ private fun HunterCallPanel(st: GameState, tokenOverride: String?) {
                         if (direct.incoming && direct.status == "ringing") {
                             TextButton(onClick = {
                                 scope.launch {
-                                    try { call.respondDirectCall(direct.id, "accept"); joinAudioCall(direct.id) }
+                                    try { call.respondDirectCall(direct.id, "accept"); Notif.clearCall(context); joinAudioCall(direct.id) }
                                     catch (error: Exception) { Toast.makeText(context, error.message, Toast.LENGTH_LONG).show() }
                                 }
                             }) { Text("Annehmen") }
-                            TextButton(onClick = { scope.launch { runCatching { call.respondDirectCall(direct.id, "decline") } } }) { Text("Ablehnen") }
+                            TextButton(onClick = { scope.launch { runCatching { call.respondDirectCall(direct.id, "decline"); Notif.clearCall(context) } } }) { Text("Ablehnen") }
                         } else if (direct.status == "ringing") {
                             TextButton(onClick = { scope.launch { runCatching { call.respondDirectCall(direct.id, "cancel") } } }) { Text("Abbrechen") }
                         } else if (direct.status == "active") {
@@ -304,14 +418,16 @@ private fun CallAvatar(participant: CallParticipant, speaking: Boolean, muted: B
 }
 
 @Composable
-private fun PrivateChat(st: GameState, tokenOverride: String?) {
+private fun PrivateChat(st: GameState, tokenOverride: String?, targetOverride: String? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var selectedPlayer by rememberSaveable { mutableStateOf("") }
     var text by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val isAdmin = st.self.role == "admin"
-    val target = if (isAdmin) selectedPlayer.takeIf { id -> st.players.any { it.id == id } } ?: st.players.firstOrNull()?.id.orEmpty() else st.self.id.orEmpty()
+    val target = if (isAdmin) targetOverride?.takeIf { id -> st.players.any { it.id == id } }
+        ?: selectedPlayer.takeIf { id -> st.players.any { it.id == id } }
+        ?: st.players.firstOrNull()?.id.orEmpty() else st.self.id.orEmpty()
     val messages = st.privateMessages.filter { it.playerId == target }
     val listState = rememberLazyListState()
     LaunchedEffect(target, messages.size) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1) }
@@ -330,7 +446,7 @@ private fun PrivateChat(st: GameState, tokenOverride: String?) {
         }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
-        if (isAdmin) {
+        if (isAdmin && targetOverride == null) {
             LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(st.players, key = { it.id }) { p ->
                     FilterChip(selected = target == p.id, onClick = { selectedPlayer = p.id }, label = { Text(p.name) })

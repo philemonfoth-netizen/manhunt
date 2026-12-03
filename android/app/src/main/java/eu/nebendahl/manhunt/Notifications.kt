@@ -12,10 +12,12 @@ object Notif {
     const val CH_TRACK = "tracking"
     const val CH_ALARM = "alarm"
     const val CH_EVENTS = "events"
-    const val CH_CHAT = "chat"
+    const val CH_CHAT = "chat-v2"
+    const val CH_CALL = "calls"
     const val ID_CHAT = 3
     const val ID_TRACK = 1
     const val ID_ALARM = 2
+    const val ID_CALL = 4
     private const val ID_EVENT_BASE = 100
     private var nextEventId = ID_EVENT_BASE
 
@@ -31,6 +33,15 @@ object Notif {
         nm.createNotificationChannel(
             NotificationChannel(CH_CHAT, "Team-Chat", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "Nachrichten und Sprachnachrichten aus deinem Team"
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 120)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_CALL, "Hunter-Anrufe", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Eingehende Hunter-Einzelanrufe"
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 300, 150, 300, 150, 500)
             },
         )
         nm.createNotificationChannel(
@@ -82,6 +93,26 @@ object Notif {
 
     fun cancelPhotoAlarm(ctx: Context) {
         ctx.getSystemService(NotificationManager::class.java).cancel(ID_ALARM)
+    }
+
+    fun callIncoming(ctx: Context, from: String) {
+        if (!canPost(ctx)) return
+        val n = NotificationCompat.Builder(ctx, CH_CALL)
+            .setSmallIcon(R.drawable.ic_stat_manhunt)
+            .setContentTitle("📞 Eingehender Hunter-Anruf")
+            .setContentText("$from ruft dich an.")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$from ruft dich an. Öffne Manhunt, um den Anruf anzunehmen oder abzulehnen."))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openApp(ctx))
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(ID_CALL, n)
+    }
+
+    fun clearCall(ctx: Context) {
+        ctx.getSystemService(NotificationManager::class.java).cancel(ID_CALL)
     }
 
     private val chatLines = ArrayDeque<String>()

@@ -827,7 +827,15 @@ function chatGate(pl) {
 function pushChat(g, pl, msg, channel = 'team') {
   const ts = Date.now();
   const position = pl.lastLoc ? { lat: pl.lastLoc.lat, lng: pl.lastLoc.lng } : null;
-  g.chat.push({ id: rid(4), ts, pid: pl.id, name: pl.name, team: pl.role, senderRole: pl.role, channel, text: msg.text || '', voice: msg.voice || null, position });
+  const audience = Object.values(g.players)
+    .filter((player) => player.id !== pl.id
+      && (channel === 'all' ? g.settings.allChatEnabled : player.role === pl.role))
+    .map((player) => player.id);
+  g.chat.push({
+    id: rid(4), ts, pid: pl.id, name: pl.name, team: pl.role, senderRole: pl.role, channel,
+    text: msg.text || '', voice: msg.voice || null, position,
+    audience, deliveredTo: [], readBy: [],
+  });
   if (g.chat.length > 300) {
     for (const c of g.chat.splice(0, g.chat.length - 300)) if (c.voice) fs.unlink(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`), () => {});
   }
@@ -844,6 +852,29 @@ function chatChannel(g, pl, requested) {
   if (!g.settings.allChatEnabled) throw new HttpError(409, 'Der Chat für alle ist in diesem Spiel aus');
   if (!isPlaying(pl)) throw new HttpError(403, 'Zuschauer können im Chat für alle nur mitlesen');
   return 'all';
+}
+function chatMessageAudience(g, message) {
+  if (Array.isArray(message.audience)) return message.audience;
+  return Object.values(g.players)
+    .filter((player) => player.id !== message.pid
+      && (message.channel === 'all' ? (message.senderRole === 'admin' || g.settings.allChatEnabled) : player.role === message.team))
+    .map((player) => player.id);
+}
+function privateMessageAudience(message) {
+  if (Array.isArray(message.audience)) return message.audience;
+  return message.senderRole === 'admin' ? [message.playerId] : ['admin'];
+}
+function chatReceiptSummary(message, audience) {
+  const intended = new Set(audience);
+  const delivered = new Set((message.deliveredTo || []).filter((id) => intended.has(id)));
+  const read = new Set((message.readBy || []).filter((id) => intended.has(id)));
+  for (const id of read) delivered.add(id);
+  const latest = (times, ids) => Math.max(0, ...[...ids].map((id) => Number(times?.[id]) || 0));
+  return {
+    delivered: delivered.size, read: read.size, total: intended.size,
+    deliveredAt: latest(message.deliveredAt, delivered),
+    readAt: latest(message.readAt, read),
+  };
 }
 function deleteVoiceFiles(code) {
   try { for (const f of fs.readdirSync(VOICE_DIR)) if (f.startsWith(code + '_')) fs.unlinkSync(path.join(VOICE_DIR, f)); } catch { /* egal */ }
@@ -1659,7 +1690,8 @@ function buildState(g, auth) {
   const chatTeam = isAdmin ? null : viewerRole;
   const chat = (s.chatEnabled || isAdmin ? g.chat : g.chat.filter((message) => message.senderRole === 'admin'))
     .filter((c) => isAdmin || (c.channel === 'all' ? (s.allChatEnabled || c.senderRole === 'admin') : c.team === chatTeam))
-    .slice(ended ? -300 : -120).map(({ id, ts, pid, name, team, channel, text, voice, position, senderRole }) => {
+    .slice(ended ? -300 : -120).map((message) => {
+      const { id, ts, pid, name, team, channel, text, voice, position, senderRole } = message;
       let visiblePosition = visibleIds.has(pid) && position && (!spectatorCut || ts <= spectatorCut) ? position : null;
       const sender = g.players[pid];
       if (visiblePosition && !ended && viewerRole === 'hunter' && team === 'runner' && sender?.role === 'runner') {
@@ -1675,15 +1707,26 @@ function buildState(g, auth) {
         : team === 'runner' ? 'Runner-Chat'
           : team === 'hunter' ? 'Hunter-Chat'
             : 'Zuschauer-Chat';
-      return { id, ts, pid, name, team, channel: channel || 'team', senderRole: senderRole || team, sourceLabel, text, voice: voice || null, position: visiblePosition };
+      const out = { id, ts, pid, name, team, channel: channel || 'team', senderRole: senderRole || team, sourceLabel, text, voice: voice || null, position: visiblePosition };
+      const isSender = isAdmin
+        ? out.senderRole === 'admin' && pid === `admin:${auth.mgr?.id}`
+        : pid === viewer.id;
+      if (isSender) out.receipt = chatReceiptSummary(message, chatMessageAudience(g, message));
+      return out;
     });
   const privateMessages = (g.privateMessages || [])
     .filter((message) => isAdmin || message.playerId === viewer.id)
     .slice(-200).map((message) => {
-      if (!isAdmin) return { ...message, position: null };
+      const { audience, deliveredTo, readBy, deliveredAt, readAt, senderManagerId, ...publicMessage } = message;
+      const isSender = isAdmin
+        ? message.senderRole === 'admin' && message.senderManagerId === auth.mgr?.id
+        : message.senderId === viewer.id;
+      const receipt = isSender ? chatReceiptSummary(message, privateMessageAudience(message)) : undefined;
+      if (!isAdmin) return { ...publicMessage, position: null, ...(receipt ? { receipt } : {}) };
       const player = g.players[message.playerId];
       return {
-        ...message,
+        ...publicMessage,
+        ...(receipt ? { receipt } : {}),
         playerName: player?.name || message.playerName || 'Spieler',
         playerRole: player?.role || message.playerRole || 'spectator',
         position: message.position || null,
@@ -1724,11 +1767,17 @@ function buildState(g, auth) {
     gameplay,
     hunterAlerts: isAdmin || viewerRole === 'hunter' ? (g.hunterAlerts || []).slice(-20) : [],
     drawings: (g.drawings || [])
-      .filter((drawing) => isAdmin || (drawing.visibility || 'hunters') === 'all' || (drawing.visibility || 'hunters') === viewerRole)
-      .map(({ id, type, lat, lng, sizeM, points, label, color, createdBy, createdByRole, createdAt, visibility }) => ({
-        id, type, lat, lng, sizeM, points: points?.map(({ lat: pointLat, lng: pointLng }) => ({ lat: pointLat, lng: pointLng })),
-        label, color: sanitizeDrawingColor(color), createdBy, createdByRole, createdAt, visibility: visibility || 'hunters',
-      })),
+      .filter((drawing) => {
+        const visibility = (drawing.visibility || 'hunter') === 'hunters' ? 'hunter' : drawing.visibility || 'hunter';
+        return isAdmin || visibility === 'all' || visibility === viewerRole;
+      })
+      .map(({ id, type, lat, lng, sizeM, points, label, text, color, createdBy, createdByRole, createdAt, visibility }) => {
+        const drawingVisibility = (visibility || 'hunter') === 'hunters' ? 'hunter' : visibility || 'hunter';
+        return {
+          id, type, lat, lng, sizeM, points: points?.map(({ lat: pointLat, lng: pointLng }) => ({ lat: pointLat, lng: pointLng })),
+          label, text, color: sanitizeDrawingColor(color), createdBy, createdByRole, createdAt, visibility: drawingVisibility,
+        };
+      }),
     self,
     players,
     photos: g.photos.filter((ph) => visibleIds.has(ph.pid)).map(({ id, pid, ts, quest, reactions }) => ({
@@ -1819,6 +1868,13 @@ async function deleteAccountData(a) {
       g.photos = g.photos.filter((x) => x.pid !== pl.id);
       for (const c of g.chat.filter((x) => x.pid === pl.id && x.voice)) await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`)).catch(() => {});
       g.chat = g.chat.filter((x) => x.pid !== pl.id);
+      for (const message of [...g.chat, ...(g.privateMessages || [])]) {
+        if (Array.isArray(message.audience)) message.audience = message.audience.filter((id) => id !== pl.id);
+        for (const key of ['deliveredTo', 'readBy']) {
+          if (Array.isArray(message[key])) message[key] = message[key].filter((id) => id !== pl.id);
+        }
+        for (const key of ['deliveredAt', 'readAt']) if (message[key]) delete message[key][pl.id];
+      }
       for (const ph of g.photos) if (ph.reactions) delete ph.reactions[pl.id];
       const old = pl.name;
       pl.name = 'Gelöschter Spieler'; pl.accountId = null; pl.lastLoc = null; pl.inbox = []; pl.flags = {}; pl.token = rid(18);
@@ -2642,13 +2698,55 @@ async function handleGame(req, res, url, code, rest) {
     const targetPlayer = g.players[playerId];
     g.privateMessages.push({
       id: rid(6), playerId, senderId: auth.admin ? null : playerId,
+      senderManagerId: auth.admin ? auth.mgr.id : null,
       sender, senderRole: auth.admin ? 'admin' : auth.player.role, text, ts: Date.now(),
+      audience: auth.admin ? [playerId] : ['admin'], deliveredTo: [], readBy: [],
       playerName: targetPlayer.name, playerRole: targetPlayer.role,
       position: targetPlayer.lastLoc ? { lat: targetPlayer.lastLoc.lat, lng: targetPlayer.lastLoc.lng } : null,
     });
     if (g.privateMessages.length > 2000) g.privateMessages.splice(0, g.privateMessages.length - 2000);
     save(); notify(g.code);
     return sendJSON(res, 201, { ok: true });
+  }
+  if (rest === 'chat/receipts' && m === 'POST') {
+    const b = await readJSON(req);
+    const lists = ['deliveredChat', 'readChat', 'deliveredPrivate', 'readPrivate'];
+    for (const key of lists) {
+      if (b[key] !== undefined && (!Array.isArray(b[key]) || b[key].length > 300
+        || b[key].some((id) => typeof id !== 'string' || id.length > 32))) {
+        throw new HttpError(400, 'Ungültige Nachrichtenbestätigungen');
+      }
+    }
+    const actorId = auth.admin ? 'admin' : auth.player.id;
+    let changed = false;
+    const apply = (messages, ids, audienceFor, isRead) => {
+      const requested = new Set(ids || []);
+      for (const message of messages || []) {
+        if (!requested.has(message.id)) continue;
+        const audience = audienceFor(message);
+        if (!audience.includes(actorId)) continue;
+        message.deliveredTo ||= [];
+        message.readBy ||= [];
+        if (!message.deliveredTo.includes(actorId)) {
+          message.deliveredTo.push(actorId);
+          message.deliveredAt ||= {};
+          message.deliveredAt[actorId] = Date.now();
+          changed = true;
+        }
+        if (isRead && !message.readBy.includes(actorId)) {
+          message.readBy.push(actorId);
+          message.readAt ||= {};
+          message.readAt[actorId] = Date.now();
+          changed = true;
+        }
+      }
+    };
+    apply(g.chat, b.deliveredChat, (message) => chatMessageAudience(g, message), false);
+    apply(g.chat, b.readChat, (message) => chatMessageAudience(g, message), true);
+    apply(g.privateMessages, b.deliveredPrivate, privateMessageAudience, false);
+    apply(g.privateMessages, b.readPrivate, privateMessageAudience, true);
+    if (changed) { save(); notify(g.code); }
+    return sendJSON(res, 200, { ok: true });
   }
   const directCallId = rest.match(/^call\/direct\/([A-Za-z0-9]+)(?:\/(accept|decline|cancel|leave|mute|signal))?$/);
   if (rest === 'call/direct' && m === 'GET') {
@@ -2851,9 +2949,9 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'drawings' && m === 'POST') {
     if (!auth.admin && auth.player.role !== 'hunter') throw new HttpError(403, 'Nur Hunter und Spielleitung dürfen Kartenmarkierungen einzeichnen');
     const b = await readJSON(req);
-    if (!['point', 'circle', 'square', 'freehand', 'polygon'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
+    if (!['point', 'circle', 'square', 'freehand', 'polygon', 'text'].includes(b.type)) throw new HttpError(400, 'Ungültige Markierungsform');
     if (b.color !== undefined && !/^#[0-9a-f]{6}$/i.test(String(b.color))) throw new HttpError(400, 'Ungültige Markierungsfarbe');
-    const visibility = auth.admin ? (b.visibility || 'all') : 'hunters';
+    const visibility = auth.admin ? (b.visibility || 'all') : 'hunter';
     if (!['all', 'hunter', 'runner'].includes(visibility)) throw new HttpError(400, 'Ungültige Sichtbarkeit der Kartenmarkierung');
     let drawing;
     if (b.type === 'freehand' || b.type === 'polygon') {
@@ -2866,10 +2964,15 @@ async function handleGame(req, res, url, code, rest) {
       if (b.type === 'polygon') drawing.type = 'polygon';
     } else {
       const { lat, lng } = parseLoc(b);
-      if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
+      if (b.type === 'text') {
+        const text = cleanText(b.text, 300);
+        if (!text) throw new HttpError(400, 'Bitte gib den Kartentext ein');
+        drawing = { type: 'text', lat, lng, text };
+      } else if (b.type !== 'point' && (!Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000)) {
         throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
+      } else {
+        drawing = { type: b.type, lat, lng, sizeM: b.type === 'point' ? 0 : Math.round(Number(b.sizeM)) };
       }
-      drawing = { type: b.type, lat, lng, sizeM: b.type === 'point' ? 0 : Math.round(Number(b.sizeM)) };
     }
     g.drawings ||= [];
     if (g.drawings.length >= 200) throw new HttpError(409, 'Es können höchstens 200 Kartenmarkierungen gespeichert werden');
@@ -2924,11 +3027,16 @@ async function handleGame(req, res, url, code, rest) {
         drawing.lat = lat; drawing.lng = lng;
       }
       if (b.sizeM !== undefined) {
-        if (drawing.type === 'point' || !Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000) {
+        if (['point', 'text'].includes(drawing.type) || !Number.isFinite(Number(b.sizeM)) || Number(b.sizeM) < 25 || Number(b.sizeM) > 10000) {
           throw new HttpError(400, 'Größe muss zwischen 25 und 10.000 Metern liegen');
         }
         drawing.sizeM = Math.round(Number(b.sizeM));
       }
+    }
+    if (drawing.type === 'text' && b.text !== undefined) {
+      const text = cleanText(b.text, 300);
+      if (!text) throw new HttpError(400, 'Bitte gib den Kartentext ein');
+      drawing.text = text;
     }
     if (b.color !== undefined) drawing.color = sanitizeDrawingColor(b.color);
     if (b.label !== undefined) drawing.label = String(b.label || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60);
@@ -3013,6 +3121,10 @@ async function handleGame(req, res, url, code, rest) {
         id: rid(4), ts, pid: `admin:${auth.mgr.id}`, name: auth.mgr.name || 'Spielleitung',
         team: all ? 'admin' : channel, channel: all ? 'all' : 'team',
         senderRole: 'admin', text, voice: null, position: null,
+        audience: Object.values(g.players)
+          .filter((player) => all || player.role === channel)
+          .map((player) => player.id),
+        deliveredTo: [], readBy: [],
       });
       if (g.chat.length > 300) {
         for (const chatMessage of g.chat.splice(0, g.chat.length - 300)) {
@@ -3260,7 +3372,7 @@ const CSP = [
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.tile.opentopomap.org https://server.arcgisonline.com",
-  "connect-src 'self'",
+  "connect-src 'self' https://routing.openstreetmap.de",
   "frame-ancestors 'none'",
   "base-uri 'self'",
 ].join('; ');

@@ -79,6 +79,7 @@ data class GeoCoord(val lat: Double, val lng: Double)
 data class MapDrawing(
     val id: String, val type: String, val lat: Double?, val lng: Double?, val sizeM: Double,
     val points: List<GeoCoord>, val color: String, val label: String, val createdBy: String,
+    val text: String? = null,
 )
 data class MissionSite(val id: String, val name: String, val lat: Double, val lng: Double, val radiusM: Double)
 data class RescueState(

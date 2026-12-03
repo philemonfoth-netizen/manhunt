@@ -1,6 +1,7 @@
 package eu.nebendahl.manhunt
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -19,6 +20,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.widget.Toast
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -100,6 +102,7 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
     val scope = rememberCoroutineScope()
     val routePicking = remember(st.game.code) { mutableStateOf(false) }
     val routePoints = remember(st.game.code) { mutableStateOf<List<GeoCoord>>(emptyList()) }
+    val routeDestination = remember(st.game.code) { mutableStateOf<GeoCoord?>(null) }
     val routeStatus = remember(st.game.code) { mutableStateOf("") }
     val currentState by rememberUpdatedState(st)
     val currentFix by rememberUpdatedState(fix)
@@ -121,6 +124,8 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
                 if (!routePicking.value || event == null || map == null) return false
                 val destination = map.projection.fromPixels(event.x.toInt(), event.y.toInt())
                 routePicking.value = false
+                routeDestination.value = GeoCoord(destination.latitude, destination.longitude)
+                routePoints.value = emptyList()
                 routeStatus.value = "Fußwegroute wird berechnet …"
                 val start = currentFix ?: currentState.me()?.loc
                 if (start == null) {
@@ -260,11 +265,24 @@ fun MapTab(st: GameState, serverNow: Long, focus: MapFocus?, useMyGps: Boolean =
                         routePicking.value = true
                         routeStatus.value = "Tippe auf die Karte, um dein persönliches Ziel zu setzen."
                     }) { Text("Route") }
-                    if (routePoints.value.isNotEmpty()) {
+                    if (routeDestination.value != null) {
                         SmallFloatingActionButton(onClick = {
                             routePoints.value = emptyList()
+                            routeDestination.value = null
                             routeStatus.value = ""
                         }) { Text("Route löschen") }
+                        SmallFloatingActionButton(onClick = {
+                            val target = routeDestination.value ?: return@SmallFloatingActionButton
+                            val origin = routePoints.value.firstOrNull() ?: (fix ?: st.me()?.loc)
+                            val originPart = origin?.let { "&origin=${it.lat},${it.lng}" }.orEmpty()
+                            val url = Uri.parse("https://www.google.com/maps/dir/?api=1$originPart" +
+                                "&destination=${target.lat},${target.lng}&travelmode=walking")
+                            try {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW, url))
+                            } catch (error: Exception) {
+                                Toast.makeText(ctx, "Navigation konnte nicht geöffnet werden: ${error.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }) { Text("Navigation starten") }
                     }
                     if (routeStatus.value.isNotBlank()) {
                         Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)) {
@@ -573,6 +591,16 @@ private fun redrawState(
                 title = drawing.label.ifBlank { "Freihandlinie" }
                 infoWindow = null
             })
+            "text" -> {
+                val lat = drawing.lat ?: continue
+                val lng = drawing.lng ?: continue
+                m.overlays.add(Marker(m).apply {
+                    position = GeoPoint(lat, lng)
+                    title = drawing.text.orEmpty().ifBlank { "Kartentext" }
+                    snippet = "Karten-Text · ${drawing.createdBy}"
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                })
+            }
         }
     }
     if (routePoints.size >= 2) {

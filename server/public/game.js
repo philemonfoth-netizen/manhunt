@@ -7,6 +7,14 @@
   const CODE = ((location.pathname.match(/^\/g\/([A-Za-z0-9]+)/) || [])[1] || '').toUpperCase();
   if (!CODE) { location.replace('/'); return; }
   const IDKEY = 'manhunt:' + CODE;
+  const DARK_MODE_KEY = 'manhunt:dark-mode';
+  function setDarkMode(enabled) {
+    document.documentElement.classList.toggle('theme-dark', enabled);
+    localStorage.setItem(DARK_MODE_KEY, enabled ? '1' : '0');
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) themeColor.content = enabled ? '#0a110d' : '#14201a';
+  }
+  setDarkMode(localStorage.getItem(DARK_MODE_KEY) === '1');
   const adminToken = localStorage.getItem('manhunt:admin');
   const adminMode = new URLSearchParams(location.search).get('admin') === '1' && !!adminToken;
   let ident = null;
@@ -130,8 +138,9 @@
   const layers = { markers: new Map(), trails: new Map(), trailPoints: new Map(), circles: new Map(), chatBubbles: new Map(), drawings: [], self: null, selfAcc: null, zone: null, zoneKind: null, extras: [] };
   let lastFix = null, lastFixSpeedKmh = null, watchId = null, tracking = false, geoErr = '', wakeLock = null, nextSendAt = 0, sending = false;
   let activeDrawType = null, drawingSig = '', movingDrawingId = null, polygonDraft = [];
-  let routeTarget = null, routeLayer = null, routeRequestId = 0, routePicking = false;
-  let zoneEditing = false, zoneDraft = [], zonePreviewLayer = null;
+  let routeTarget = null, routeLayer = null, routeRequestId = 0, routePicking = false, routeNavigationButton = null;
+  let routeStart = null;
+  let zoneEditing = false, zoneDraft = [], zonePreviewLayer = null, zoneDraftShape = null;
   const CHAT_MAP_DURATION_MS = 10000;
   let replayActive = false;
   const pendingTrail = [];
@@ -141,6 +150,229 @@
   let seenPhotos = null, seenMsg = null, prevStatus = null, prevCaught = null, photoSig = '', bannerSig = '';
   let refreshing = false, again = false, tab = 'lage', seenInbox = null;
   const seenChat = new Set();
+  const unreadSeenChat = new Set(), unreadSeenPrivate = new Set();
+  const deliveredReceiptIds = new Set(), readReceiptIds = new Set();
+  let receiptRequest = false;
+  const chatUnreadKey = `manhunt:${CODE}:chat-unread:${adminMode ? 'admin' : (ident?.id || 'player')}`;
+  const chatHistoryKey = `${chatUnreadKey}:history`;
+  let chatUnread = {};
+  let chatHistoryInitialized = false;
+  try {
+    const stored = JSON.parse(localStorage.getItem(chatUnreadKey) || '{}');
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      chatUnread = Object.fromEntries(Object.entries(stored).filter(([, count]) => Number.isInteger(count) && count > 0));
+    }
+  } catch { chatUnread = {}; }
+  try {
+    const history = JSON.parse(localStorage.getItem(chatHistoryKey) || 'null');
+    if (history && Array.isArray(history.chat) && Array.isArray(history.private)) {
+      history.chat.forEach((id) => unreadSeenChat.add(id));
+      history.private.forEach((id) => unreadSeenPrivate.add(id));
+      chatHistoryInitialized = true;
+    }
+  } catch { chatHistoryInitialized = false; }
+
+  function persistChatUnread() {
+    localStorage.setItem(chatUnreadKey, JSON.stringify(chatUnread));
+    updateChatTabBadge();
+  }
+  function persistChatHistory() {
+    const trimHistory = (ids) => {
+      while (ids.size > 600) ids.delete(ids.values().next().value);
+      return [...ids];
+    };
+    localStorage.setItem(chatHistoryKey, JSON.stringify({
+      chat: trimHistory(unreadSeenChat),
+      private: trimHistory(unreadSeenPrivate),
+    }));
+    chatHistoryInitialized = true;
+  }
+  function clearChatUnread(view) {
+    if (!chatUnread[view]) return;
+    delete chatUnread[view];
+    persistChatUnread();
+  }
+  function updateChatTabBadge() {
+    const badge = $('#chatUnreadBadge');
+    if (!badge) return;
+    const count = Object.values(chatUnread).reduce((sum, value) => sum + value, 0);
+    badge.hidden = count === 0;
+    badge.textContent = String(count > 99 ? '99+' : count);
+    $('#tabbtn-chat')?.setAttribute('aria-label', count ? `Chat, ${count} ungelesene Nachrichten` : 'Chat');
+  }
+  function classifyUnreadChat(message) {
+    if (me().role === 'admin') {
+      if (message.senderRole === 'admin' || message.pid === me().id) return null;
+      return message.channel === 'all' ? 'admin-chat:all'
+        : message.team === 'runner' ? 'admin-chat:runner'
+          : message.team === 'hunter' ? 'admin-chat:hunter'
+            : message.team === 'spectator' ? 'admin-chat:spectator' : null;
+    }
+    if (message.pid === me().id) return null;
+    return message.channel === 'all' && S.settings.allChatEnabled ? 'all' : 'team';
+  }
+  function processChatUnread(prev) {
+    const seedOnly = !prev && !chatHistoryInitialized;
+    let historyChanged = false;
+    let unreadChanged = false;
+    const addUnread = (view) => {
+      if (!view) return;
+      if (tab === 'chat' && activeChatView === view) {
+        unreadChanged ||= !!chatUnread[view];
+        delete chatUnread[view];
+        return;
+      }
+      chatUnread[view] = (chatUnread[view] || 0) + 1;
+      unreadChanged = true;
+    };
+    for (const message of S.chat || []) {
+      if (!unreadSeenChat.has(message.id)) {
+        if (!seedOnly) addUnread(classifyUnreadChat(message));
+        unreadSeenChat.add(message.id);
+        historyChanged = true;
+      }
+    }
+    for (const message of S.privateMessages || []) {
+      if (!unreadSeenPrivate.has(message.id)) {
+        if (!seedOnly && message.senderId !== me().id
+          && !(me().role === 'admin' && message.senderRole === 'admin')) {
+          addUnread(me().role === 'admin' ? `private:${message.playerId}` : 'private');
+        }
+        unreadSeenPrivate.add(message.id);
+        historyChanged = true;
+      }
+    }
+    if (historyChanged || !chatHistoryInitialized) persistChatHistory();
+    if (unreadChanged) persistChatUnread();
+    else updateChatTabBadge();
+  }
+  function reportChatReceipts() {
+    if (!S || receiptRequest) return;
+    const isAdmin = me().role === 'admin';
+    const visibleChat = S.chat || [];
+    const privateMessages = S.privateMessages || [];
+    const deliveredChat = isAdmin ? [] : visibleChat
+      .filter((message) => message.pid !== me().id && !deliveredReceiptIds.has(message.id))
+      .map((message) => message.id);
+    const privateTarget = isAdmin ? activeChatView.slice('private:'.length) : me().id;
+    const privateOpen = tab === 'chat' && (isAdmin
+      ? activeChatView.startsWith('private:') && !!privateTarget
+      : activeChatView === 'private');
+    const deliveredPrivate = privateMessages
+      .filter((message) => !deliveredReceiptIds.has(`private:${message.id}`))
+      .map((message) => message.id);
+    const readChat = tab === 'chat' && !isAdmin && activeChatView !== 'call'
+      ? visibleChat.filter((message) => {
+        if (message.pid === me().id || readReceiptIds.has(message.id)) return false;
+        if (activeChatView === 'all') return message.channel === 'all';
+        if (activeChatView === 'team') return message.channel !== 'all';
+        return false;
+      }).map((message) => message.id)
+      : [];
+    const readPrivate = privateOpen ? privateMessages
+      .filter((message) => {
+        if (readReceiptIds.has(`private:${message.id}`)) return false;
+        return isAdmin
+          ? message.playerId === privateTarget && message.senderRole !== 'admin'
+          : message.senderRole === 'admin';
+      }).map((message) => message.id) : [];
+    if (!deliveredChat.length && !deliveredPrivate.length && !readChat.length && !readPrivate.length) return;
+    receiptRequest = true;
+    api(`/api/g/${CODE}/chat/receipts`, {
+      method: 'POST', token: TOKEN,
+      body: { deliveredChat, readChat, deliveredPrivate, readPrivate },
+    }).then(() => {
+      deliveredChat.forEach((id) => deliveredReceiptIds.add(id));
+      deliveredPrivate.forEach((id) => deliveredReceiptIds.add(`private:${id}`));
+      readChat.forEach((id) => readReceiptIds.add(id));
+      readPrivate.forEach((id) => readReceiptIds.add(`private:${id}`));
+    }).catch((error) => toast(`Nachrichtenstatus konnte nicht aktualisiert werden: ${error.message}`))
+      .finally(() => { receiptRequest = false; });
+  }
+  function receiptStatus(receipt, isPrivate = false) {
+    if (!receipt || !receipt.total) return null;
+    if (isPrivate) {
+      const read = receipt.read > 0;
+      const delivered = receipt.delivered > 0;
+      const ts = read ? receipt.readAt : delivered ? receipt.deliveredAt : 0;
+      return h('small', { class: 'chat-receipt' },
+        read ? 'Gelesen' : delivered ? 'Zugestellt' : 'Gesendet',
+        ts ? [' · ', clock(ts)] : null);
+    }
+    return h('small', { class: 'chat-receipt' },
+      `${receipt.delivered}/${receipt.total} zugestellt · ${receipt.read}/${receipt.total} gelesen`,
+      receipt.readAt ? [' · zuletzt gelesen ', clock(receipt.readAt)] : null);
+  }
+  function chatIcon(kind) {
+    const paths = {
+      send: 'M22 2 11 13 M22 2 15 22 11 13 2 9 22 2',
+      mic: 'M12 1a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3ZM5 10v1a7 7 0 0 0 14 0v-1M12 18v5m-4 0h8',
+    };
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    for (const [name, value] of Object.entries({
+      viewBox: '0 0 24 24', width: '20', height: '20', fill: 'none', 'aria-hidden': 'true', focusable: 'false',
+    })) svg.setAttribute(name, value);
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    for (const [name, value] of Object.entries({
+      d: paths[kind], stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    })) path.setAttribute(name, value);
+    svg.append(path);
+    return svg;
+  }
+  function chatThemeToggle() {
+    const button = h('button', {
+      class: 'chat-theme-toggle', type: 'button',
+      'aria-pressed': String(document.documentElement.classList.contains('theme-dark')),
+      onclick: () => {
+        const enabled = !document.documentElement.classList.contains('theme-dark');
+        setDarkMode(enabled);
+        button.textContent = enabled ? '☀️' : '🌙';
+        button.title = enabled ? 'Helles Design einschalten' : 'Darkmode einschalten';
+        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-pressed', String(enabled));
+      },
+    }, document.documentElement.classList.contains('theme-dark') ? '☀️' : '🌙');
+    button.title = document.documentElement.classList.contains('theme-dark') ? 'Helles Design einschalten' : 'Darkmode einschalten';
+    button.setAttribute('aria-label', button.title);
+    return button;
+  }
+  function mapIcon(kind) {
+    const paths = {
+      layers: 'M12 3 2 8l10 5 10-5-10-5Zm-8 9 8 4 8-4M4 16l8 5 8-5',
+      draw: 'm4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Zm9.5-12.5 3 3',
+      route: 'M6 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm12-10a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM7 15c0-5 10-2 10-6',
+      zone: 'M4 5h6v6H4zM14 4l6 2v5l-6-2zM5 15l5-1 2 6-7-1zM15 14h5v6h-5z',
+      fit: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M8 8l-5-5m13 5 5-5M8 16l-5 5m13-5 5 5',
+      locate: 'M12 2v4m0 12v4M2 12h4m12 0h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z',
+    };
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    for (const [name, value] of Object.entries({
+      viewBox: '0 0 24 24', width: '20', height: '20', fill: 'none', 'aria-hidden': 'true', focusable: 'false',
+    })) svg.setAttribute(name, value);
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    for (const [name, value] of Object.entries({
+      d: paths[kind], stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    })) path.setAttribute(name, value);
+    svg.append(path);
+    return svg;
+  }
+  function mapToolSummary(label, icon) {
+    return h('summary', { title: label, 'aria-label': label }, mapIcon(icon), h('span', { class: 'map-tool-label' }, label));
+  }
+  function chatComposer(input, send, voiceButton = null) {
+    const sendButton = h('button', {
+      class: 'chat-send', type: 'button', title: 'Nachricht senden', 'aria-label': 'Nachricht senden',
+      disabled: !input.value.trim(), onclick: send,
+    }, chatIcon('send'));
+    const updateSendState = () => { sendButton.disabled = !input.value.trim(); };
+    input.addEventListener('input', updateSendState);
+    input.classList.add('chat-message-input');
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); }
+    });
+    const inputWrap = h('div', { class: 'chat-input-wrap' }, input);
+    return h('div', { class: 'chatbar chat-composer' }, voiceButton, inputWrap, sendButton);
+  }
 
   const me = () => S.self;
   const isPlayer = () => S && (S.self.role === 'runner' || S.self.role === 'hunter');
@@ -151,15 +383,32 @@
   function unlockAudio() {
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch { /* egal */ }
   }
-  function beep(times = 3) {
+  function beep(times = 3, frequency = 880, gap = 0.3) {
     if (!audioCtx) return;
     for (let i = 0; i < times; i++) {
       const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-      o.frequency.value = 880; g.gain.value = 0.2; o.connect(g); g.connect(audioCtx.destination);
-      const t = audioCtx.currentTime + i * 0.3; o.start(t); o.stop(t + 0.18);
+      o.frequency.value = frequency; g.gain.value = 0.0001; o.connect(g); g.connect(audioCtx.destination);
+      const t = audioCtx.currentTime + i * gap;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.18, t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      o.start(t); o.stop(t + 0.21);
     }
   }
   const buzz = (pattern) => { try { navigator.vibrate && navigator.vibrate(pattern); } catch { /* egal */ } };
+  function alertFeedback(kind = 'event') {
+    const patterns = {
+      alarm: { count: 4, frequency: 880, gap: 0.28, vibration: [0, 350, 120, 350, 120, 500] },
+      call: { count: 2, frequency: 660, gap: 0.45, vibration: [0, 250, 150, 250] },
+      message: { count: 1, frequency: 740, gap: 0.3, vibration: [0, 120] },
+      event: { count: 2, frequency: 520, gap: 0.32, vibration: [0, 180, 100, 180] },
+    };
+    const signal = patterns[kind] || patterns.event;
+    beep(signal.count, signal.frequency, signal.gap);
+    buzz(signal.vibration);
+  }
+  document.addEventListener('pointerdown', unlockAudio, { once: true, capture: true });
+  document.addEventListener('keydown', unlockAudio, { once: true, capture: true });
   async function requestWake() {
     try {
       if ('wakeLock' in navigator) {
@@ -237,14 +486,15 @@
   function initMap() {
     map = L.map('map', { zoomControl: true }).setView([51.16, 10.45], 6);
     const mapControls = $('.mapbtns');
+    L.DomEvent.disableClickPropagation(mapControls);
     L.DomEvent.disableScrollPropagation(mapControls);
     mapControls.addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
     mapControls.addEventListener('touchmove', (event) => event.preventDefault(), { passive: false });
     const initialTiles = mapTileConfig();
     let activeTileLayer = L.tileLayer(initialTiles.url, initialTiles.options).addTo(map);
     const mapStyle = $('#mapStyle');
-    L.DomEvent.disableClickPropagation(mapStyle.parentElement);
-    L.DomEvent.disableScrollPropagation(mapStyle.parentElement);
+    L.DomEvent.disableClickPropagation(mapStyle.closest('.map-style-tools'));
+    L.DomEvent.disableScrollPropagation(mapStyle.closest('.map-style-tools'));
     mapStyle.value = getMapStyle();
     mapStyle.addEventListener('change', () => {
       try { setMapStyle(mapStyle.value); }
@@ -301,8 +551,10 @@
       activeDrawType = null;
       map.getContainer().style.cursor = '';
       $('#drawingStatus').textContent = 'Wird gespeichert …';
-      const body = { type, lat: event.latlng.lat, lng: event.latlng.lng, color: $('#drawingColor').value, label: $('#drawingLabel').value };
-      if (type !== 'point') body.sizeM = Number($('#drawingSize').value);
+      const body = { type, lat: event.latlng.lat, lng: event.latlng.lng, color: $('#drawingColor').value };
+      if (type === 'text') body.text = $('#drawingLabel').value;
+      else body.label = $('#drawingLabel').value;
+      if (!['point', 'text'].includes(type)) body.sizeM = Number($('#drawingSize').value);
       if (me().role === 'admin') body.visibility = $('#drawingVisibility').value;
       api(`/api/g/${CODE}/drawings`, { method: 'POST', token: TOKEN, body })
         .then(() => { $('#drawingStatus').textContent = ''; refresh(); })
@@ -352,26 +604,58 @@
     zonePreviewLayer.clearLayers();
     const points = zoneDraft.map((point) => [point.lat, point.lng]);
     if (points.length > 1) {
-      const shape = points.length >= 3
+      zoneDraftShape = points.length >= 3
         ? L.polygon(points, { color: '#f2bc0f', weight: 4, dashArray: '8 6', fillOpacity: 0.12 })
         : L.polyline(points, { color: '#f2bc0f', weight: 4, dashArray: '8 6' });
-      zonePreviewLayer.addLayer(shape);
+      zonePreviewLayer.addLayer(zoneDraftShape);
+    } else {
+      zoneDraftShape = null;
     }
-    for (const point of points) zonePreviewLayer.addLayer(L.circleMarker(point, {
-      radius: 6, color: '#14201a', weight: 2, fillColor: '#f2bc0f', fillOpacity: 1,
-    }));
-    $('#zoneDrawingStatus').textContent = `${zoneDraft.length} Eckpunkte. Mindestens 3 Punkte zum Speichern.`;
+    zoneDraft.forEach((point, index) => {
+      const handle = L.marker(points[index], {
+        draggable: true,
+        icon: L.divIcon({ className: 'drawing-handle-icon', html: '<span></span>', iconSize: [18, 18], iconAnchor: [9, 9] }),
+      });
+      handle.on('drag', (event) => {
+        const moved = event.target.getLatLng();
+        zoneDraft[index] = { lat: moved.lat, lng: moved.lng };
+        zoneDraftShape?.setLatLngs(zoneDraft.map((vertex) => [vertex.lat, vertex.lng]));
+        updateZoneDraftStatus();
+      });
+      zonePreviewLayer.addLayer(handle);
+    });
+    updateZoneDraftStatus();
+  }
+  function updateZoneDraftStatus() {
+    $('#zoneDrawingStatus').textContent = `${zoneDraft.length} Eckpunkte. Ziehe vorhandene Punkte zum Anpassen oder klicke für neue Punkte.`;
     $('#saveZoneBtn').disabled = zoneDraft.length < 3;
   }
+  function existingZonePoints() {
+    const points = S.settings.zonePolygon || [];
+    if (points.length >= 3) return points.map(({ lat, lng }) => ({ lat, lng }));
+    if (!S.settings.zoneEnabled || !S.settings.zoneRadiusM) return [];
+    const latRadius = S.settings.zoneRadiusM / 111320;
+    const lngRadius = S.settings.zoneRadiusM / Math.max(1000, 111320 * Math.cos(S.settings.zoneLat * Math.PI / 180));
+    return Array.from({ length: 16 }, (_, index) => {
+      const angle = index * Math.PI * 2 / 16;
+      return {
+        lat: S.settings.zoneLat + latRadius * Math.sin(angle),
+        lng: S.settings.zoneLng + lngRadius * Math.cos(angle),
+      };
+    });
+  }
   function initZoneDrawingControls() {
-    const editButton = h('button', { class: 'btn small light', type: 'button', text: 'Spielfeld anpassen', onclick: () => {
+    const editButton = h('button', { class: 'btn small light map-tool-action', type: 'button', onclick: () => {
       tools.hidden = false;
       editButton.hidden = true;
-      zoneEditing = true; zoneDraft = []; activeDrawType = null; movingDrawingId = null;
+      zonePanel.open = true;
+      zoneEditing = true; zoneDraft = existingZonePoints(); activeDrawType = null; movingDrawingId = null;
       map.getContainer().style.cursor = 'crosshair';
       drawZoneDraft();
-      $('#zoneDrawingStatus').textContent = 'Klicke mindestens drei neue Eckpunkte auf der Karte.';
-    } });
+      $('#zoneDrawingStatus').textContent = zoneDraft.length
+        ? 'Ziehe vorhandene Eckpunkte oder klicke, um weitere hinzuzufügen.'
+        : 'Klicke mindestens drei Eckpunkte auf der Karte.';
+    } }, mapIcon('zone'), 'Spielfeld anpassen');
     const undo = h('button', { class: 'btn small light', type: 'button', onclick: () => {
       if (!zoneEditing || !zoneDraft.length) return;
       zoneDraft.pop(); drawZoneDraft();
@@ -385,9 +669,9 @@
         await api(`/api/g/${CODE}/zone`, {
           method: 'PATCH', token: TOKEN, body: { zonePolygon: zoneDraft },
         });
-        zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null;
+        zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null; zoneDraftShape = null;
         map.getContainer().style.cursor = '';
-        tools.hidden = true; editButton.hidden = false;
+        tools.hidden = true; editButton.hidden = false; zonePanel.open = false;
         $('#zoneDrawingStatus').textContent = 'Spielfeld gespeichert.';
         refresh();
       } catch (error) {
@@ -397,21 +681,26 @@
       }
     } }, 'Spielfeld speichern');
     const cancel = h('button', { class: 'btn small light', type: 'button', onclick: () => {
-      zoneEditing = false; zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null;
+      zoneEditing = false; zoneDraft = []; zonePreviewLayer?.remove(); zonePreviewLayer = null; zoneDraftShape = null;
       map.getContainer().style.cursor = '';
-      tools.hidden = true; editButton.hidden = false;
+      tools.hidden = true; editButton.hidden = false; zonePanel.open = false;
       $('#zoneDrawingStatus').textContent = '';
     } }, 'Abbrechen');
-    const tools = h('div', { class: 'maptools zone-tools', hidden: true },
+    const tools = h('div', { class: 'maptools-content zone-tools-content', hidden: true },
       h('strong', {}, 'Spielfeld anpassen'),
-      h('span', { class: 'small' }, 'Klicke neue Eckpunkte. Mindestens 3 Punkte ersetzen das bisherige Polygon.'),
+      h('span', { class: 'small' }, 'Vorhandene Eckpunkte lassen sich ziehen und die Fläche passt sich live an; Klicks fügen Punkte hinzu. Mindestens 3 Punkte speichern das Spielfeld. Ein Kreis-Spielfeld wird dabei in ein Polygon umgewandelt.'),
       h('div', { class: 'row' }, undo),
       h('div', { class: 'row' }, saveZone, cancel),
       h('span', { id: 'zoneDrawingStatus', class: 'small' }));
-    L.DomEvent.disableClickPropagation(tools);
-    L.DomEvent.disableScrollPropagation(tools);
-    $('.mapbtns').append(editButton);
-    $('.mapbtns').append(tools);
+    const zonePanel = h('details', { class: 'maptools zone-tools' },
+      mapToolSummary('Spielfeld anpassen', 'zone'),
+      h('div', { class: 'maptools-content' }, editButton, tools));
+    zonePanel.addEventListener('toggle', () => {
+      if (zoneEditing && !zonePanel.open) zonePanel.open = true;
+    });
+    L.DomEvent.disableClickPropagation(zonePanel);
+    L.DomEvent.disableScrollPropagation(zonePanel);
+    $('.mapbtns').append(zonePanel);
   }
   function drawPolygonDraft() {
     if (!previewDrawing) previewDrawing = L.layerGroup().addTo(map);
@@ -447,11 +736,13 @@
   async function requestRoute() {
     const requestId = ++routeRequestId;
     const status = $('#routeStatus');
+    if (routeNavigationButton) routeNavigationButton.hidden = !routeTarget;
     status.textContent = 'Route wird berechnet …';
     routeLayer?.remove(); routeLayer = null;
     try {
       const start = await freshFix();
       if (!start) throw new Error('Dein Standort ist noch nicht verfügbar. Aktiviere GPS und versuche es erneut.');
+      routeStart = start;
       const coords = `${start.lng},${start.lat};${routeTarget.lng},${routeTarget.lat}`;
       const url = `https://routing.openstreetmap.de/routed-foot/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=false`;
       const response = await fetch(url);
@@ -469,16 +760,33 @@
       const distance = route.distance >= 1000 ? `${(route.distance / 1000).toFixed(1)} km` : `${Math.round(route.distance)} m`;
       const minutes = Math.max(1, Math.round(route.duration / 60));
       status.textContent = `Route: ${distance}, etwa ${minutes} Min. Fußweg. Nur für dich sichtbar.`;
+      routeNavigationButton.hidden = false;
       routePicking = false;
     } catch (error) {
-      if (requestId === routeRequestId) status.textContent = error.message;
+      if (requestId === routeRequestId) status.textContent = error instanceof TypeError
+        ? 'Der Routendienst ist nicht erreichbar. Du kannst trotzdem „Navigation starten“ verwenden.'
+        : error.message;
     }
   }
   function initRouteControls() {
-    const routeTools = h('div', { class: 'maptools route-tools' },
+    routeNavigationButton = h('button', { class: 'btn small runner', type: 'button', hidden: true, onclick: () => {
+      if (!routeTarget) return;
+      const params = new URLSearchParams({
+        api: '1',
+        destination: `${routeTarget.lat},${routeTarget.lng}`,
+        travelmode: 'walking',
+      });
+      if (routeStart) params.set('origin', `${routeStart.lat},${routeStart.lng}`);
+      window.open(`https://www.google.com/maps/dir/?${params}`, '_blank', 'noopener');
+    } }, 'Navigation starten');
+    const routeTools = h('details', { class: 'maptools route-tools' },
+      mapToolSummary('Persönliche Route', 'route'),
+      h('div', { class: 'maptools-content' },
       h('strong', {}, 'Persönliche Route'),
       h('button', { class: 'btn small light', type: 'button', onclick: () => {
         routeRequestId++; routePicking = true; activeDrawType = null; movingDrawingId = null;
+        routeTarget = null; routeStart = null; routeLayer?.remove(); routeLayer = null;
+        routeNavigationButton.hidden = true;
         polygonDraft = []; previewDrawing?.remove(); previewDrawing = null;
         const drawingStatus = $('#drawingStatus');
         if (drawingStatus) drawingStatus.textContent = '';
@@ -490,11 +798,13 @@
       } }, 'Ziel auf Karte wählen'),
       h('button', { class: 'btn small light', type: 'button', onclick: () => {
         routeRequestId++; routePicking = false; routeTarget = null;
+        routeStart = null; routeNavigationButton.hidden = true;
         routeLayer?.remove(); routeLayer = null; map.getContainer().style.cursor = '';
         $('#routeStatus').textContent = '';
       } }, 'Route löschen'),
+      routeNavigationButton,
       h('span', { id: 'routeStatus', class: 'small' }),
-      h('span', { class: 'small muted' }, 'Dein Standort und Ziel werden zur Routenberechnung an OpenStreetMap weitergegeben.'));
+      h('span', { class: 'small muted' }, 'Dein Standort und Ziel werden zur Routenberechnung an OpenStreetMap weitergegeben.')));
     L.DomEvent.disableClickPropagation(routeTools);
     L.DomEvent.disableScrollPropagation(routeTools);
     $('.mapbtns').append(routeTools);
@@ -505,16 +815,26 @@
       h('option', { value: 'circle' }, 'Kreis'),
       h('option', { value: 'square' }, 'Quadrat'),
       h('option', { value: 'polygon' }, 'Polygon'),
-      h('option', { value: 'freehand' }, 'Freihandlinie'));
+      h('option', { value: 'freehand' }, 'Freihandlinie'),
+      h('option', { value: 'text' }, 'Text'));
     const size = h('input', { id: 'drawingSize', type: 'number', min: '25', max: '10000', step: '25', value: '200', title: 'Kreisradius oder halbe Seitenlänge in Metern' });
     const color = h('input', { id: 'drawingColor', type: 'color', value: '#c7301f', 'aria-label': 'Farbe der Markierung' });
     const label = h('input', { id: 'drawingLabel', type: 'text', maxlength: '60', placeholder: 'Beschriftung (optional)' });
+    type.addEventListener('change', () => {
+      const isText = type.value === 'text';
+      label.maxLength = isText ? 300 : 60;
+      label.placeholder = isText ? 'Text auf der Karte' : 'Beschriftung (optional)';
+      size.disabled = isText || type.value === 'point' || type.value === 'polygon' || type.value === 'freehand';
+    });
     const visibility = me().role === 'admin' ? h('select', { id: 'drawingVisibility', 'aria-label': 'Sichtbarkeit der Kartenmarkierung' },
       h('option', { value: 'all' }, 'Für alle sichtbar'),
       h('option', { value: 'hunter' }, 'Nur für Hunter sichtbar'),
       h('option', { value: 'runner' }, 'Nur für Runner sichtbar')) : null;
     const start = h('button', { class: 'btn small light', type: 'button', onclick: () => {
       const selected = type.value;
+      if (selected === 'text' && !label.value.trim()) {
+        toast('Bitte gib den Text ein, der auf der Karte erscheinen soll.'); return;
+      }
       if (['circle', 'square'].includes(selected) && (!Number.isFinite(Number(size.value)) || Number(size.value) < 25 || Number(size.value) > 10000)) {
         toast('Größe muss zwischen 25 und 10.000 Metern liegen.'); return;
       }
@@ -526,7 +846,8 @@
       $('#drawingStatus').textContent = selected === 'freehand'
         ? 'Karte gedrückt halten und die Linie ziehen.'
         : selected === 'polygon' ? 'Klicke mindestens drei Punkte auf der Karte, dann „Polygon speichern“.'
-          : 'Tippe auf die Karte, um die Markierung zu setzen.';
+          : selected === 'text' ? 'Tippe auf die Karte, um den Text zu platzieren.'
+            : 'Tippe auf die Karte, um die Markierung zu setzen.';
       $('#polygonFinish').hidden = selected !== 'polygon';
       $('#polygonUndo').hidden = selected !== 'polygon';
     } }, 'Einzeichnen');
@@ -540,12 +861,14 @@
     } }, 'Abbrechen');
     const polygonUndo = h('button', { id: 'polygonUndo', class: 'btn small light', type: 'button', hidden: true, disabled: true, onclick: () => { polygonDraft.pop(); drawPolygonDraft(); } }, 'Punkt zurück');
     const polygonFinish = h('button', { id: 'polygonFinish', class: 'btn small', type: 'button', hidden: true, disabled: true, onclick: savePolygonDraft }, 'Polygon speichern');
-    const tools = h('div', { class: 'maptools' },
+    const tools = h('details', { class: 'maptools drawing-tools' },
+      mapToolSummary(me().role === 'admin' ? 'Kartenmarkierungen' : 'Hunter-Markierung', 'draw'),
+      h('div', { class: 'maptools-content' },
       h('strong', {}, me().role === 'admin' ? 'Kartenmarkierung' : 'Hunter-Markierung'),
       type, label, color, size, visibility,
       h('span', { class: 'small' }, 'Kreisradius / halbe Quadratseite (m)'),
       h('div', { class: 'row' }, start, polygonUndo, polygonFinish, cancel),
-      h('span', { id: 'drawingStatus', class: 'small' }));
+      h('span', { id: 'drawingStatus', class: 'small' })));
     L.DomEvent.disableClickPropagation(tools);
     L.DomEvent.disableScrollPropagation(tools);
     type.addEventListener('change', () => { size.disabled = !['circle', 'square'].includes(type.value); });
@@ -708,6 +1031,7 @@
   function drawingVertices(drawing) {
     if (drawing.points?.length) return drawing.points.map((point) => ({ lat: point.lat, lng: point.lng }));
     if (drawing.type === 'point') return [];
+    if (drawing.type === 'text') return [];
     const latRadius = drawing.sizeM / 111320;
     const lngRadius = drawing.sizeM / Math.max(1000, 111320 * Math.cos(drawing.lat * Math.PI / 180));
     if (drawing.type === 'circle') return Array.from({ length: 32 }, (_, index) => {
@@ -734,6 +1058,13 @@
       let layer;
       if (drawing.type === 'point') {
         layer = L.circleMarker([drawing.lat, drawing.lng], { radius: 8, color: '#14201a', weight: 2, fillColor: color, fillOpacity: 1 });
+      } else if (drawing.type === 'text') {
+        const icon = L.divIcon({
+          className: 'map-text-drawing',
+          html: `<span style="--drawing-color:${color}">${esc(drawing.text)}</span>`,
+          iconSize: null,
+        });
+        layer = L.marker([drawing.lat, drawing.lng], { icon });
       } else if (drawing.type === 'freehand') {
         layer = L.polyline(vertices.map((p) => [p.lat, p.lng]), { color, weight: 4, opacity: 0.9 });
       } else if (drawing.type === 'circle') {
@@ -746,19 +1077,25 @@
       } else {
         layer = L.polygon(vertices.map((p) => [p.lat, p.lng]), { color, weight: 3, fillOpacity: 0.15 });
       }
-      const label = drawing.label || ({
+      const label = drawing.type === 'text' ? drawing.text : drawing.label || ({
         point: 'Punkt', circle: `Kreis (${drawing.sizeM} m Radius)`,
         square: `Quadrat (${drawing.sizeM} m halbe Seitenlänge)`,
-        freehand: 'Freihandlinie', polygon: 'Polygon',
+        freehand: 'Freihandlinie', polygon: 'Polygon', text: 'Text',
       }[drawing.type]);
       const canEdit = me().role === 'admin' || drawing.createdByRole === 'hunter';
       const colorInput = h('input', { type: 'color', value: color, 'aria-label': 'Farbe', disabled: !canEdit });
-      const labelInput = h('input', { type: 'text', maxlength: '60', value: drawing.label || '', placeholder: 'Beschriftung', disabled: !canEdit });
+      const labelInput = h('input', {
+        type: 'text', maxlength: drawing.type === 'text' ? '300' : '60',
+        value: drawing.type === 'text' ? drawing.text : drawing.label || '',
+        placeholder: drawing.type === 'text' ? 'Kartentext' : 'Beschriftung', disabled: !canEdit,
+      });
       const controls = [
         canEdit ? h('label', { class: 'small drawing-color' }, 'Farbe', colorInput) : h('span', { class: 'small' }, `Farbe: ${color}`),
         labelInput,
       ];
-      if (canEdit) controls.push(h('button', { class: 'btn small', type: 'button', onclick: () => updateDrawing(drawing.id, { color: colorInput.value, label: labelInput.value }) }, 'Änderungen speichern'));
+      if (canEdit) controls.push(h('button', { class: 'btn small', type: 'button', onclick: () => updateDrawing(drawing.id, {
+        color: colorInput.value, ...(drawing.type === 'text' ? { text: labelInput.value } : { label: labelInput.value }),
+      }) }, 'Änderungen speichern'));
       if (canEdit) controls.push(h('button', { class: 'btn small light', type: 'button', onclick: () => {
           movingDrawingId = drawing.id;
           $('#drawingStatus').textContent = 'Tippe auf die Karte, um die Form zu verschieben.';
@@ -774,7 +1111,7 @@
         h('div', { class: 'row' }, controls));
       layer.addTo(map).bindPopup(popup);
       layers.drawings.push(layer);
-      if (canEdit && drawing.type !== 'point' && vertices.length <= 100) {
+      if (canEdit && !['point', 'text'].includes(drawing.type) && vertices.length <= 100) {
         const handleIcon = L.divIcon({ className: 'drawing-handle-icon', html: '<span></span>', iconSize: [18, 18], iconAnchor: [9, 9] });
         const editHandles = () => {
           const staleHandles = layers.drawings.filter((item) => item.options?.drawingHandle === drawing.id);
@@ -782,22 +1119,65 @@
           layers.drawings = layers.drawings.filter((item) => item.options?.drawingHandle !== drawing.id);
           const points = drawingVertices(drawing);
           const handles = [];
+          let livePreview = null;
+          const updatePreview = () => {
+            const latlngs = points.map((vertex) => [vertex.lat, vertex.lng]);
+            if (!livePreview) {
+              const style = drawing.type === 'freehand'
+                ? { color, weight: 4, opacity: 0.9 }
+                : { color, weight: 3, fillOpacity: 0.15 };
+              livePreview = drawing.type === 'freehand'
+                ? L.polyline(latlngs, style)
+                : L.polygon(latlngs, style);
+              livePreview.addTo(map);
+              layer.setStyle({ opacity: 0, fillOpacity: 0 });
+            } else {
+              livePreview.setLatLngs(latlngs);
+            }
+          };
+          const savePoints = async () => {
+            const saved = await updateDrawing(drawing.id, {
+              points,
+              ...(drawing.type === 'freehand' ? {} : { type: 'polygon' }),
+            });
+            livePreview?.remove();
+            livePreview = null;
+            if (!saved) {
+              drawingSig = '';
+              updateDrawings();
+            }
+          };
           points.forEach((point, index) => {
             const handle = L.marker([point.lat, point.lng], { draggable: true, icon: handleIcon, keyboard: true });
-            handle.on('dragend', async (event) => {
+            handle.on('drag', (event) => {
               const moved = event.target.getLatLng();
               points[index] = { lat: moved.lat, lng: moved.lng };
-              await updateDrawing(drawing.id, { points, ...(drawing.type === 'freehand' ? {} : { type: 'polygon' }) });
+              updatePreview();
             });
+            handle.on('dragend', savePoints);
             handles.push(handle);
             if (index < points.length - (drawing.type === 'freehand' ? 1 : 0)) {
               const next = points[(index + 1) % points.length];
               const mid = { lat: (point.lat + next.lat) / 2, lng: (point.lng + next.lng) / 2 };
               const edge = L.marker([mid.lat, mid.lng], { draggable: true, icon: handleIcon, keyboard: true, opacity: 0.7 });
-              edge.on('dragend', async (event) => {
+              let insertedIndex = null;
+              edge.on('drag', (event) => {
                 const moved = event.target.getLatLng();
-                points.splice(index + 1, 0, { lat: moved.lat, lng: moved.lng });
-                await updateDrawing(drawing.id, { points, type: 'polygon' });
+                if (insertedIndex == null) {
+                  insertedIndex = index + 1;
+                  points.splice(insertedIndex, 0, { lat: moved.lat, lng: moved.lng });
+                } else {
+                  points[insertedIndex] = { lat: moved.lat, lng: moved.lng };
+                }
+                updatePreview();
+              });
+              edge.on('dragend', (event) => {
+                if (insertedIndex == null) {
+                  const moved = event.target.getLatLng();
+                  insertedIndex = index + 1;
+                  points.splice(insertedIndex, 0, { lat: moved.lat, lng: moved.lng });
+                }
+                savePoints();
               });
               handles.push(edge);
             }
@@ -813,8 +1193,14 @@
     }
   }
   async function updateDrawing(id, body) {
-    try { await api(`/api/g/${CODE}/drawings/${encodeURIComponent(id)}`, { method: 'PATCH', token: TOKEN, body }); refresh(); }
-    catch (e) { toast(e.message); }
+    try {
+      await api(`/api/g/${CODE}/drawings/${encodeURIComponent(id)}`, { method: 'PATCH', token: TOKEN, body });
+      await refresh();
+      return true;
+    } catch (e) {
+      toast(e.message);
+      return false;
+    }
   }
   function pickupPopup(pu) {
     const d = lastFix ? haversine(lastFix.lat, lastFix.lng, pu.lat, pu.lng) : null;
@@ -862,6 +1248,11 @@
   /* Foto                                                             */
   /* ---------------------------------------------------------------- */
   const myPlayer = () => S.players.find((p) => p.id === me().id);
+  const isDesktopDevice = () => {
+    const mobileUA = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+      || navigator.userAgentData?.mobile === true;
+    return !mobileUA && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+  };
   const myLastPhotoTs = () => Math.max((myPlayer() && myPlayer().lastPhotoTs) || 0, localLastPhoto);
   function photoState() {
     const s = S.settings, g = S.game;
@@ -896,9 +1287,13 @@
       else toast(q ? 'Quest-Foto hochgeladen' : 'Foto hochgeladen');
       refresh();
     } catch (e) { toast(`Foto-Upload fehlgeschlagen: ${e.message}`, 6000); }
-    finally { uploading = false; renderLage(); }
+    finally {
+      uploading = false;
+      renderLage();
+      if (tab === 'photos') { photoSig = ''; renderPhotos(); }
+    }
   }
-  function alarm() { beep(3); buzz([300, 150, 300, 150, 300]); toast('Foto fällig!', 5000); }
+  function alarm() { alertFeedback('alarm'); toast('Foto fällig!', 5000); }
 
   /* ---------------------------------------------------------------- */
   /* Darstellung                                                      */
@@ -1028,7 +1423,36 @@
   }
   function renderActions() {
     const el = $('#tab-actions'); if (!el || !S) return;
-    if (me().role === 'admin') { el.replaceChildren(card('', h('p', {}, 'Als Spielleitung siehst du hier nichts. Fähigkeiten verschenken kannst du im Admin-Bereich unter „Spieler“.'))); return; }
+    if (me().role === 'admin') {
+      const activeRunners = S.players.filter((player) => player.role === 'runner' && !player.caught)
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const giftJoker = async (player) => {
+        if (!confirm(`Einen Fotojoker an ${player.name} verschenken?`)) return;
+        try {
+          await api(`/api/admin/games/${CODE}/give`, {
+            method: 'POST', token: TOKEN,
+            body: { playerId: player.id, ability: 'photoJoker', count: 1 },
+          });
+          toast(`🃏 Fotojoker an ${player.name} verschenkt.`);
+          refresh();
+        } catch (error) { toast(error.message); }
+      };
+      const gifts = !S.settings.photosEnabled
+        ? h('p', { class: 'small muted' }, 'Fotojoker sind nicht verfügbar, weil die Fotofunktion ausgeschaltet ist.')
+        : !S.settings.adminGiftsEnabled
+          ? h('p', { class: 'small muted' }, 'Aktiviere in den Spieleinstellungen „Spielleitung darf Fähigkeiten verschenken“, um Fotojoker zu vergeben.')
+          : activeRunners.length
+            ? h('ul', { class: 'plist' }, activeRunners.map((player) => h('li', {},
+              h('span', { class: 'grow' }, player.name),
+              h('button', { class: 'btn small light', type: 'button', onclick: () => giftJoker(player) }, '🃏 Joker verschenken'))))
+            : h('p', { class: 'small muted' }, 'Es gibt aktuell keine aktiven Runner, denen du einen Fotojoker schenken kannst.');
+      el.replaceChildren(
+        card('', h('h3', {}, 'Fotojoker verschenken'),
+          h('p', { class: 'small muted' }, 'Ein Fotojoker erledigt die aktuelle Foto-Runde eines Runners.'),
+          gifts),
+        card('', h('p', {}, 'Weitere Fähigkeiten kannst du im Admin-Bereich unter „Spieler“ verschenken.')));
+      return;
+    }
     if (me().role === 'spectator') { el.replaceChildren(card('', h('p', {}, 'Als Zuschauer hast du keine Fähigkeiten und Quests. Aktive Effekte siehst du auf der Karte und in den Meldungen.'))); return; }
     const g = S.game, sf = S.self;
     const kids = [];
@@ -1086,9 +1510,14 @@
     catch (e) { toast(e.message); }
   }
   /* ---------------- Team-Chat mit Sprachnachrichten ---------------- */
-  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team', adminChatChannel = 'all', privateChatOpen = false, privatePlayerId = '';
+  let chatSig = '', recorder = null, recChunks = [], recStart = 0, chatChannel = 'team', adminChatChannel = 'all', privatePlayerId = '';
+  let activeChatView = 'team', chatSidebarCollapsed = localStorage.getItem('manhunt:chat-sidebar-collapsed') === '1';
+  let chatIconsOnly = localStorage.getItem('manhunt:chat-sidebar-icons') === '1';
+  let chatSidebarWidth = Number(localStorage.getItem('manhunt:chat-sidebar-width')) || 248;
+  let chatResizeCleanup = null;
   let callJoined = false, callMuted = false, callSelfId = '', callParticipants = [], callPeers = new Map(), callLocalStream = null;
-  let callMode = 'group', activeDirectCallId = '', directCalls = [], directCallPollTimer = null, directCallPollBusy = false;
+  let callMode = 'group', activeDirectCallId = '', directCalls = [], directCallStates = new Map(), directCallPollTimer = null, directCallPollBusy = false;
+  let callParticipantIds = null;
   let callPollBusy = false, callAudioContext = null, callSpeaking = new Set(), callIceServers = [{ urls: 'stun:stun.l.google.com:19302' }], callUiSignature = '', callPlaybackWarning = false, callPollWarning = '';
   function playCallAudio(audio) {
     audio.play().catch(() => {
@@ -1102,10 +1531,11 @@
     const participants = callParticipants.filter((participant) => participant.role !== 'admin').map((participant) => h('div', {
       class: `call-user${callSpeaking.has(participant.id) && !participant.muted ? ' speaking' : ''}${participant.muted ? ' muted' : ''}`,
       'data-call-id': participant.id,
+      'aria-label': `${participant.name}: ${participant.muted ? 'Mikrofon aus' : callSpeaking.has(participant.id) ? 'Spricht gerade' : 'Im Anruf'}`,
     },
     participant.avatar ? h('img', { src: `/api/avatar/${encodeURIComponent(participant.name)}?v=${encodeURIComponent(participant.avatar)}`, alt: '' })
       : h('span', { class: 'call-initial' }, participant.name.trim().charAt(0).toUpperCase() || '?'),
-    h('span', {}, participant.name), h('small', {}, participant.muted ? 'Mikrofon aus' : 'Hunter'),
+    h('span', {}, participant.name), h('small', {}, participant.muted ? 'Mikrofon aus' : callSpeaking.has(participant.id) ? 'Spricht gerade' : 'Hunter'),
     participant.muted ? h('span', { class: 'call-mute-indicator', 'aria-label': 'Mikrofon stummgeschaltet' }, '🔇') : null));
     const controls = callJoined
       ? h('div', { class: 'row call-controls' },
@@ -1147,12 +1577,13 @@
   }
   function updateCallCard() {
     const old = $('#hunter-call');
-    const next = callCard();
+    const host = $('#chatCallContent');
+    const next = activeChatView === 'call' ? callCard() : null;
     const signature = next ? `${callJoined}|${callMode}|${activeDirectCallId}|${callMuted}|${callParticipants.map((participant) => `${participant.id}:${participant.name}:${participant.avatar || ''}:${participant.muted ? 1 : 0}`).join('|')}|${directCalls.map((call) => `${call.id}:${call.status}`).join(',')}` : '';
     if (old && !next) { old.remove(); callUiSignature = ''; }
     else if (next && (!old || signature !== callUiSignature)) {
       if (old) old.replaceWith(next);
-      else $('#tab-chat')?.prepend(next);
+      else host?.replaceChildren(next);
       callUiSignature = signature;
     }
     for (const [id, peer] of callPeers) {
@@ -1177,17 +1608,26 @@
         tile.append(indicator);
       } else if (!participant.muted) indicator?.remove();
     }
-    if (next && me().role === 'hunter' && !directCallPollTimer) {
+    if (S?.settings.hunterCallEnabled && S.game.status === 'running' && me().role === 'hunter' && !directCallPollTimer) {
       pollDirectCalls();
       directCallPollTimer = setInterval(pollDirectCalls, 2500);
     }
+    if (activeChatView === 'call' && $('#chatWorkspace')) renderChatSidebar();
   }
   async function pollDirectCalls() {
     if (directCallPollBusy || callJoined || !S?.settings.hunterCallEnabled || me().role !== 'hunter' || S.game.status !== 'running') return;
     directCallPollBusy = true;
     try {
       const result = await api(`/api/g/${CODE}/call/direct`, { token: TOKEN });
+      const previousCalls = directCallStates;
       directCalls = result.calls || [];
+      directCallStates = new Map(directCalls.map((call) => [call.id, call.status]));
+      const ringingCalls = directCalls.filter((call) => call.incoming && call.status === 'ringing');
+      if (ringingCalls.some((call) => previousCalls.get(call.id) !== 'ringing')) {
+        const incoming = ringingCalls.find((call) => previousCalls.get(call.id) !== 'ringing');
+        alertFeedback('call');
+        toast(`📞 ${incoming.fromName} ruft dich an`, 8000);
+      }
       updateCallCard();
     } catch (error) {
       if (error.status && error.status < 500 && directCallPollTimer) {
@@ -1323,6 +1763,9 @@
       const result = await api(callBasePath(), { token: TOKEN });
       callSelfId = result.selfId;
       callParticipants = result.participants;
+      const participantIds = new Set(callParticipants.filter((participant) => participant.role !== 'admin').map((participant) => participant.id));
+      if (callParticipantIds && [...participantIds].some((id) => !callParticipantIds.has(id))) alertFeedback('call');
+      callParticipantIds = participantIds;
       if (Array.isArray(result.iceServers) && result.iceServers.length) callIceServers = result.iceServers;
       const present = new Set(callParticipants.map((participant) => participant.id));
       for (const id of callPeers.keys()) if (!present.has(id)) closeCallPeer(id);
@@ -1369,6 +1812,7 @@
     for (const id of callPeers.keys()) closeCallPeer(id);
     callLocalStream?.getTracks().forEach((track) => track.stop());
     callLocalStream = null; callParticipants = []; callSpeaking.clear();
+    callParticipantIds = null;
     callMuted = false;
     callPlaybackWarning = false; callPollWarning = '';
     callAudioContext?.close(); callAudioContext = null;
@@ -1378,79 +1822,237 @@
     callUiSignature = '';
     updateCallCard();
   }
+  function ensureChatWorkspace() {
+    const root = $('#tab-chat');
+    if (!root || !S) return null;
+    let workspace = $('#chatWorkspace');
+    if (workspace) return workspace;
+    const sidebar = h('aside', { id: 'chatSidebar', class: 'chat-sidebar' });
+    const main = h('section', { id: 'chatMain', class: 'chat-main', 'aria-live': 'polite' });
+    const resizer = h('div', { class: 'chat-sidebar-resizer', role: 'separator', tabindex: '0', 'aria-label': 'Seitenleistenbreite ändern' });
+    workspace = h('div', { id: 'chatWorkspace', class: 'chat-workspace' }, sidebar, resizer, main);
+    workspace.style.setProperty('--chat-sidebar-width', `${Math.min(360, Math.max(210, chatSidebarWidth))}px`);
+    root.replaceChildren(workspace);
+    let toggleButton, iconsButton;
+    const applyCollapsed = () => {
+      workspace.classList.toggle('sidebar-collapsed', chatSidebarCollapsed);
+      workspace.classList.toggle('sidebar-icons-only', chatIconsOnly && !chatSidebarCollapsed);
+      sidebar.setAttribute('aria-label', chatSidebarCollapsed ? 'Chat-Seitenleiste eingeklappt' : 'Chat-Seitenleiste');
+      if (toggleButton) {
+        toggleButton.textContent = chatSidebarCollapsed ? '»' : '«';
+        toggleButton.setAttribute('aria-expanded', String(!chatSidebarCollapsed));
+      }
+      if (iconsButton) {
+        iconsButton.textContent = chatIconsOnly ? 'Aa' : '☷';
+        iconsButton.title = chatIconsOnly ? 'Chatnamen anzeigen' : 'Chatliste auf Symbole begrenzen';
+        iconsButton.setAttribute('aria-label', iconsButton.title);
+        iconsButton.setAttribute('aria-pressed', String(chatIconsOnly));
+      }
+    };
+    const toggle = () => {
+      chatSidebarCollapsed = !chatSidebarCollapsed;
+      localStorage.setItem('manhunt:chat-sidebar-collapsed', chatSidebarCollapsed ? '1' : '0');
+      applyCollapsed();
+    };
+    const move = (event) => {
+      if (!resizer.hasPointerCapture(event.pointerId)) return;
+      const maxWidth = Math.min(360, Math.max(120, workspace.clientWidth - 190));
+      const width = Math.min(maxWidth, Math.max(120, event.clientX - workspace.getBoundingClientRect().left));
+      chatSidebarWidth = width;
+      workspace.style.setProperty('--chat-sidebar-width', `${width}px`);
+    };
+    const stop = (event) => {
+      if (!resizer.hasPointerCapture(event.pointerId)) return;
+      resizer.releasePointerCapture(event.pointerId);
+      localStorage.setItem('manhunt:chat-sidebar-width', String(Math.round(chatSidebarWidth)));
+    };
+    resizer.addEventListener('pointerdown', (event) => {
+      if (chatSidebarCollapsed) return;
+      resizer.setPointerCapture(event.pointerId);
+    });
+    resizer.addEventListener('pointermove', move);
+    resizer.addEventListener('pointerup', stop);
+    resizer.addEventListener('pointercancel', stop);
+    resizer.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        const maxWidth = Math.min(360, Math.max(120, workspace.clientWidth - 190));
+        chatSidebarWidth = Math.min(maxWidth, Math.max(120, chatSidebarWidth + (event.key === 'ArrowRight' ? 16 : -16)));
+        workspace.style.setProperty('--chat-sidebar-width', `${chatSidebarWidth}px`);
+        localStorage.setItem('manhunt:chat-sidebar-width', String(chatSidebarWidth));
+      }
+    });
+    toggleButton = h('button', {
+      class: 'chat-sidebar-toggle', type: 'button', title: 'Seitenleiste ein- oder ausklappen',
+      'aria-label': 'Seitenleiste ein- oder ausklappen',
+      onclick: toggle,
+    }, chatSidebarCollapsed ? '»' : '«');
+    iconsButton = h('button', {
+      class: 'chat-sidebar-toggle chat-sidebar-icons-toggle', type: 'button',
+      title: 'Chatliste auf Symbole begrenzen',
+      'aria-label': 'Chatliste auf Symbole begrenzen',
+      'aria-pressed': String(chatIconsOnly),
+      onclick: () => {
+        chatIconsOnly = !chatIconsOnly;
+        localStorage.setItem('manhunt:chat-sidebar-icons', chatIconsOnly ? '1' : '0');
+        applyCollapsed();
+      },
+    }, chatIconsOnly ? 'Aa' : '☷');
+    sidebar.append(h('div', { class: 'chat-sidebar-head' },
+      h('strong', {}, 'Unterhaltungen'),
+      h('div', { class: 'chat-sidebar-actions' }, iconsButton, toggleButton)));
+    applyCollapsed();
+    return workspace;
+  }
+  function renderChatSidebar() {
+    const workspace = ensureChatWorkspace();
+    const sidebar = workspace?.querySelector('.chat-sidebar');
+    if (!sidebar) return;
+    const head = sidebar.querySelector('.chat-sidebar-head');
+    const entries = [];
+    const isAdmin = me().role === 'admin';
+    const allOn = S.settings.allChatEnabled && S.settings.chatEnabled;
+    if (isAdmin) {
+      entries.push(['admin-chat:all', 'Chat für alle', '🌍']);
+      entries.push(['admin-chat:runner', 'Runner-Chat', '🟢']);
+      entries.push(['admin-chat:hunter', 'Hunter-Chat', '🔴']);
+      entries.push(['admin-chat:spectator', 'Zuschauer-Chat', '👁️']);
+    } else if (S.settings.chatEnabled) {
+      entries.push(['team', 'Team-Chat', '💬']);
+      if (allOn) entries.push(['all', 'Chat für alle', '🌍']);
+    }
+    if (isAdmin) {
+      for (const player of [...S.players].sort((a, b) => a.name.localeCompare(b.name))) {
+        entries.push([`private:${player.id}`, player.name, '🔒', roleName(player.role)]);
+      }
+    } else {
+      entries.push(['private', 'Spielleitung', '🔒']);
+    }
+    if (S.settings.hunterCallEnabled && S.game.status === 'running' && ['hunter', 'admin'].includes(me().role)) {
+      const participantCount = callParticipants.filter((participant) => participant.role !== 'admin').length;
+      entries.push(['call', callJoined ? (callMode === 'direct' ? 'Einzelanruf' : 'Hunter-Call') : 'Hunter-Call', '📞',
+        callJoined ? `${participantCount} verbunden` : 'Anruf & Direktanrufe']);
+    }
+    const nav = h('nav', { class: 'chat-sidebar-nav', 'aria-label': 'Chats und Anrufe' },
+      entries.map(([view, label, icon, detail]) => {
+        const selected = view === activeChatView || (view === 'team' && activeChatView === 'team')
+          || (view.startsWith('private:') && activeChatView === view);
+        const navIcon = view.startsWith('private:') ? (label.trim().charAt(0).toUpperCase() || icon) : icon;
+        const unread = chatUnread[view] || 0;
+        const button = h('button', {
+          class: `chat-nav-item${selected ? ' selected' : ''}`,
+          type: 'button',
+          'aria-current': selected ? 'page' : null,
+          'aria-label': unread ? `${label}, ${unread} ungelesene Nachrichten` : label,
+          title: `${label}${detail ? ` · ${detail}` : ''}`,
+          onclick: () => {
+            activeChatView = view;
+            clearChatUnread(view);
+            if (view.startsWith('private:')) privatePlayerId = view.slice('private:'.length);
+            if (view === 'all') chatChannel = 'all';
+            else if (view === 'team') chatChannel = 'team';
+            if (view.startsWith('admin-chat:')) {
+              const target = view.slice('admin-chat:'.length);
+              adminChatChannel = target;
+              chatChannel = target === 'all' ? 'all' : 'team';
+            }
+            chatSig = '';
+            renderChat(true);
+            reportChatReceipts();
+          },
+        }, h('span', { class: 'chat-nav-icon', 'aria-hidden': 'true' }, navIcon),
+        h('span', { class: 'chat-nav-copy' }, h('strong', {}, label), detail ? h('small', {}, detail) : null),
+        unread ? h('span', { class: 'chat-unread-badge', 'aria-label': `${unread} ungelesene Nachrichten` }, String(unread > 99 ? '99+' : unread)) : null);
+        return button;
+      }));
+    sidebar.replaceChildren(head, nav);
+  }
   function renderPrivateChat() {
-    const el = $('#tab-chat'); if (!el || !S) return;
+    const workspace = ensureChatWorkspace();
+    const main = workspace?.querySelector('#chatMain');
+    if (!main) return;
     const isAdmin = me().role === 'admin';
     const players = S.players || [];
     if (isAdmin && !players.some((p) => p.id === privatePlayerId)) privatePlayerId = players[0]?.id || '';
     const target = isAdmin ? privatePlayerId : me().id;
+    const player = players.find((p) => p.id === target);
     const list = (S.privateMessages || []).filter((msg) => msg.playerId === target);
-    const input = h('input', { type: 'text', maxlength: '1000', placeholder: 'Private Nachricht an die Spielleitung …' });
+    const input = h('input', { type: 'text', maxlength: '1000', placeholder: 'Nachricht schreiben …', 'aria-label': 'Private Nachricht' });
     const send = async () => {
       const text = input.value.trim(); if (!text || !target) return;
       try {
         await api(`/api/g/${CODE}/private-chat`, { method: 'POST', token: TOKEN, body: { text, ...(isAdmin ? { playerId: target } : {}) } });
-        input.value = ''; refresh();
+        input.value = ''; input.dispatchEvent(new Event('input')); refresh();
       } catch (e) { toast(e.message); }
     };
-    input.addEventListener('keydown', (event) => { if (event.key === 'Enter') send(); });
-    const items = list.map((msg) => h('li', { class: msg.senderRole === 'admin' ? 'mine' : '' },
-      h('div', { class: 'who' }, `${msg.sender} · ${clock(msg.ts)}`), h('div', {}, msg.text)));
-    el.replaceChildren(...[callCard(), card('',
-      h('div', { class: 'tabs chattabs' }, [
-        h('button', { 'aria-selected': 'true' }, '🔒 Privat zur Spielleitung'),
-        h('button', { onclick: () => { privateChatOpen = false; renderChat(true); } }, '💬 Zurück zum Team-Chat'),
-      ]),
-      isAdmin ? h('label', { class: 'stack small' }, 'Spieler auswählen', (() => {
-        const select = h('select', {
-          onchange: (event) => { privatePlayerId = event.target.value; renderPrivateChat(); },
-        }, players.map((player) => h('option', { value: player.id }, `${player.name} (${player.role === 'hunter' ? 'Hunter' : player.role === 'runner' ? 'Runner' : 'Zuschauer'})`)));
-        select.value = target;
-        return select;
-      })()) : null,
-      h('h3', {}, isAdmin ? `🔒 Privater Chat · ${players.find((p) => p.id === target)?.name || 'Spieler'}` : '🔒 Privater Chat mit der Spielleitung'),
-      items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, 'Noch keine privaten Nachrichten.'),
-      h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden')))].filter(Boolean));
+    const items = list.map((msg) => h('li', { class: msg.senderRole === 'admin' || msg.senderId === me().id ? 'mine' : '' },
+      h('div', { class: 'who' }, `${msg.sender} · ${clock(msg.ts)}`), h('div', {}, msg.text),
+      msg.receipt ? receiptStatus(msg.receipt, true) : null));
+    main.replaceChildren(card('chat-conversation',
+      h('header', { class: 'chat-conversation-head' },
+        h('div', {}, h('strong', {}, isAdmin ? (player ? `Privat · ${player.name}` : 'Privater Chat') : 'Privater Chat mit der Spielleitung'),
+          h('small', {}, isAdmin ? `Nur du und ${player?.name || 'dieser Spieler'} können mitlesen.` : 'Nur du und die Spielleitung können mitlesen.')),
+        chatThemeToggle()),
+      items.length ? h('ul', { class: 'chat chat-feed' }, items) : h('div', { class: 'chat-empty' }, 'Noch keine privaten Nachrichten. Schreib die erste Nachricht.'),
+      chatComposer(input, send)));
+    renderChatSidebar();
     updateCallCard();
+    reportChatReceipts();
   }
   function renderChat(force) {
-    const el = $('#tab-chat'); if (!el || !S) return;
-    if (privateChatOpen) { renderPrivateChat(); return; }
+    if (!$('#tab-chat') || !S) return;
+    if (me().role === 'admin' && !activeChatView.startsWith('admin-chat:')
+      && !activeChatView.startsWith('private:') && activeChatView !== 'call') {
+      activeChatView = 'admin-chat:all';
+      adminChatChannel = 'all';
+      chatChannel = 'all';
+    }
+    const workspace = ensureChatWorkspace();
+    const main = workspace?.querySelector('#chatMain');
+    if (!main) return;
+    renderChatSidebar();
+    if (activeChatView.startsWith('private:') || activeChatView === 'private') {
+      renderPrivateChat();
+      return;
+    }
+    if (activeChatView === 'call') {
+      main.replaceChildren(h('div', { class: 'chat-call-page' },
+        h('header', { class: 'chat-conversation-head' },
+          h('div', {}, h('strong', {}, callMode === 'direct' && callJoined ? 'Hunter-Einzelanruf' : 'Hunter-Call'),
+            h('small', {}, 'Gruppenanruf und separate Direktanrufe der Hunter')),
+          chatThemeToggle()),
+        h('div', { id: 'chatCallContent', class: 'chat-call-content' })));
+      updateCallCard();
+      return;
+    }
     const allOn = S.settings.allChatEnabled && S.settings.chatEnabled;
     if (!allOn) chatChannel = 'team';
-    const list = (S.chat || []).filter((c) => me().role === 'admin' || (c.channel || 'team') === chatChannel);
-    const sig = `${chatChannel}:${adminChatChannel}:` + list.map((c) => c.id).join(',');
-    if (!force && sig === chatSig && el.childElementCount) return;
+    const adminView = me().role === 'admin' ? activeChatView.slice('admin-chat:'.length) : '';
+    const list = (S.chat || []).filter((c) => {
+      if (me().role !== 'admin') return (c.channel || 'team') === chatChannel;
+      if (adminView === 'all') return c.channel === 'all';
+      return c.team === adminView && c.channel !== 'all';
+    });
+    const sig = `${activeChatView}:${chatChannel}:${adminChatChannel}:` + list
+      .map((c) => `${c.id}:${c.receipt?.delivered || 0}:${c.receipt?.read || 0}:${c.receipt?.readAt || 0}`)
+      .join(',');
+    if (!force && sig === chatSig && main.childElementCount) return;
     chatSig = sig;
     const team = chatChannel === 'all' ? 'alle' : { runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer', admin: 'alle Teams' }[me().role] || '';
     const items = list.map((c) => h('li', { class: c.pid === me().id || c.senderRole === 'admin' ? 'mine' : '' },
       h('div', { class: 'who' }, `${c.sourceLabel ? `[${c.sourceLabel}] ` : c.channel === 'all' ? '[Alle] ' : ''}${c.name}${me().role === 'admin' || chatChannel === 'all' ? ` (${{ runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer', admin: 'Spielleitung' }[c.team] || c.team})` : ''} · ${clock(c.ts)}`),
-      c.voice ? h('audio', { controls: true, preload: 'none', src: `/api/g/${CODE}/chat/voice/${c.voice.id}?t=${encodeURIComponent(TOKEN)}` }) : h('div', {}, c.text)));
+      c.voice ? h('audio', { controls: true, preload: 'none', src: `/api/g/${CODE}/chat/voice/${c.voice.id}?t=${encodeURIComponent(TOKEN)}` }) : h('div', {}, c.text),
+      c.receipt ? receiptStatus(c.receipt) : null));
     const input = h('input', { type: 'text', maxlength: '300', placeholder: me().role === 'admin' ? 'Nachricht senden …' : 'Nachricht ans Team …' });
     const send = async () => {
       const t = input.value.trim(); if (!t) return;
-      try { await api(`/api/g/${CODE}/chat`, { method: 'POST', token: TOKEN, body: { text: t, channel: me().role === 'admin' ? adminChatChannel : chatChannel } }); input.value = ''; refresh(); }
+      try { await api(`/api/g/${CODE}/chat`, { method: 'POST', token: TOKEN, body: { text: t, channel: me().role === 'admin' ? adminChatChannel : chatChannel } }); input.value = ''; input.dispatchEvent(new Event('input')); refresh(); }
       catch (e) { toast(e.message); }
     };
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
-    const canWrite = me().role === 'admin' || (S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator'));
-    const switcher = h('div', { class: 'tabs chattabs' },
-      me().role === 'admin' ? h('label', { class: 'chat-target' }, 'Nachricht an',
-        (() => {
-          const select = h('select', {
-            onchange: (event) => { adminChatChannel = event.target.value; renderChat(true); },
-          }, [
-            h('option', { value: 'all' }, 'Alle'),
-            h('option', { value: 'runner' }, 'Runner'),
-            h('option', { value: 'hunter' }, 'Hunter'),
-          ]);
-          select.value = adminChatChannel;
-          return select;
-        })()) : null,
-      ...(allOn && me().role !== 'admin' ? [['team', '👥 Team'], ['all', '🌍 Alle']].map(([v, l]) =>
-        h('button', { 'aria-selected': String(chatChannel === v), onclick: () => { chatChannel = v; renderChat(true); } }, l)) : []),
-      h('button', { onclick: () => { privateChatOpen = true; renderPrivateChat(); } }, '🔒 Privat zur Spielleitung'));
-    const rec = h('button', { class: 'btn rec', title: 'Gedrückt halten zum Sprechen' }, '🎙️');
+    const canWrite = me().role === 'admin'
+      ? adminView !== 'spectator'
+      : S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator');
+    const rec = h('button', { class: 'chat-mic', type: 'button', title: 'Gedrückt halten zum Sprechen', 'aria-label': 'Gedrückt halten zum Sprechen' }, chatIcon('mic'));
     const startRec = async (e) => {
       e.preventDefault();
       if (recorder) return;
@@ -1464,7 +2066,7 @@
           stream.getTracks().forEach((t) => t.stop());
           const blob = new Blob(recChunks, { type: (recorder.mimeType || 'audio/webm').split(';')[0] });
           const dur = Math.round((Date.now() - recStart) / 1000);
-          recorder = null; rec.textContent = '🎙️';
+          recorder = null; rec.replaceChildren(chatIcon('mic'));
           if (dur < 1) { toast('Zu kurz – gedrückt halten'); return; }
           try { await api(`/api/g/${CODE}/chat/voice?dur=${dur}&channel=${chatChannel}`, { method: 'POST', token: TOKEN, body: blob, contentType: blob.type }); refresh(); }
           catch (x) { toast(x.message); }
@@ -1478,13 +2080,22 @@
     rec.addEventListener('pointerdown', startRec);
     rec.addEventListener('pointerup', stopRec);
     rec.addEventListener('pointerleave', stopRec);
-    el.replaceChildren(...[callCard(), card('',
-      switcher,
-      h('h3', {}, me().role === 'admin' ? '💬 Alle Chats · Liveübersicht' : chatChannel === 'all' ? '🌍 Chat für alle' : `💬 Team-Chat (${team})`),
-      items.length ? h('ul', { class: 'chat' }, items) : h('p', { class: 'muted' }, me().role === 'admin' ? 'Noch keine Chatnachrichten.' : chatChannel === 'all' ? 'Noch keine Nachrichten. Hier lesen alle mit – auch das andere Team!' : 'Noch keine Nachrichten. Nur dein Team kann mitlesen.'),
+    main.replaceChildren(card('chat-conversation',
+      h('header', { class: 'chat-conversation-head' },
+        h('div', {}, h('strong', {}, me().role === 'admin'
+          ? adminView === 'all' ? 'Chat für alle' : `${{ runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer' }[adminView] || 'Team'}-Chat`
+          : chatChannel === 'all' ? 'Chat für alle' : `Team-Chat (${team})`),
+        h('small', {}, me().role === 'admin'
+          ? adminView === 'all' ? 'Nachrichten des Chats für alle Teams' : `Nachrichten des ${({ runner: 'Runner', hunter: 'Hunter', spectator: 'Zuschauer' })[adminView] || 'Teams'}`
+          : chatChannel === 'all' ? 'Hier lesen alle Teams mit.' : 'Nur dein Team kann hier mitlesen.')),
+        chatThemeToggle()),
+      items.length ? h('ul', { class: 'chat chat-feed' }, items) : h('div', { class: 'chat-empty' }, me().role === 'admin'
+        ? 'Noch keine Nachrichten in diesem Chat.'
+        : chatChannel === 'all' ? 'Noch keine Nachrichten. Starte die Unterhaltung.' : 'Noch keine Nachrichten. Schreib deinem Team.'),
       chatChannel === 'all' && me().role === 'spectator' ? h('p', { class: 'small muted' }, 'Als Zuschauer liest du hier nur mit.') : null,
-      canWrite ? h('div', { class: 'chatbar' }, input, h('button', { class: 'btn', onclick: send }, 'Senden'), me().role !== 'admin' && S.settings.voiceEnabled ? rec : null) : null)].filter(Boolean));
+      canWrite ? chatComposer(input, send, me().role !== 'admin' && S.settings.voiceEnabled ? rec : null) : null));
     updateCallCard();
+    reportChatReceipts();
   }
 
   /* ---------------- Freunde einladen ---------------- */
@@ -1601,9 +2212,15 @@
     $('#tab-players').replaceChildren(card('', h('h3', {}, `Spieler (${S.players.length})`), S.players.length ? h('ul', { class: 'plist' }, rows) : h('p', { class: 'muted' }, 'Noch niemand beigetreten. Teile den Link mit deinen Mitspielern.')));
     updateClocks();
   }
-  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '👏', '🤩', '👎'];
+  const REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '👏', '🤩', '👎', '🖕', '🙊'];
   const reactionText = (r) => Object.entries(r || {}).sort((a, b) => b[1] - a[1]).map(([e, n]) => `${e}${n > 1 ? n : ''}`).join(' ');
   function renderPhotos() {
+    syncPhotosTab();
+    if (!S.settings.photosEnabled) {
+      photoSig = '';
+      $('#tab-photos').replaceChildren();
+      return;
+    }
     const sig = S.photos.map((p) => p.id + reactionText(p.reactions) + (p.myReaction || '')).join(',');
     $('#tabbtn-photos').textContent = S.photos.length ? `Fotos (${S.photos.length})` : 'Fotos';
     if (lbPhoto && $('#lightbox').open) { const cur = S.photos.find((x) => x.id === lbPhoto); if (cur) renderReactions(cur); }
@@ -1611,13 +2228,31 @@
     photoSig = sig;
     const names = Object.fromEntries(S.players.map((p) => [p.id, p.name]));
     const list = [...S.photos].sort((a, b) => b.ts - a.ts);
+    const canUploadFromDesktop = isDesktopDevice()
+      && me().role === 'runner'
+      && S.game.status === 'running'
+      && !me().caught;
+    const uploadButton = canUploadFromDesktop
+      ? h('button', {
+        class: 'btn big gold', type: 'button', disabled: uploading,
+        onclick: () => { photoQuest = null; $('#desktopPhotoInput').click(); },
+      }, uploading ? 'Wird hochgeladen …' : 'Foto vom Computer hochladen')
+      : null;
     const grid = list.length ? h('div', { class: 'photos' }, list.map((ph) => {
       const src = `/api/g/${CODE}/photo/${ph.id}?t=${encodeURIComponent(TOKEN)}`;
       const cap = `${names[ph.pid] || '?'}, ${clock(ph.ts)} Uhr${ph.questTitle ? ` · ${ph.questTitle}` : ''}`;
       return h('figure', {}, h('button', { onclick: () => openLightbox(ph, src, cap), 'aria-label': `Foto von ${cap}` }, h('img', { src, alt: '', loading: 'lazy' })),
         h('figcaption', {}, cap, ph.reactions && Object.keys(ph.reactions).length ? h('div', { class: 'reacts' }, reactionText(ph.reactions)) : null));
     })) : h('p', { class: 'muted' }, S.settings.photosEnabled ? 'Noch keine Fotos. Sie erscheinen hier, sobald Runner welche hochladen.' : 'Fotos sind in diesem Spiel ausgeschaltet.');
-    $('#tab-photos').replaceChildren(card('', h('h3', {}, 'Fotos'), grid));
+    $('#tab-photos').replaceChildren(card('stack', h('h3', {}, 'Fotos'), uploadButton, grid));
+  }
+  function syncPhotosTab() {
+    const button = $('#tabbtn-photos');
+    const panel = $('#tab-photos');
+    if (!button || !panel || !S) return;
+    const enabled = !!S.settings.photosEnabled;
+    button.hidden = !enabled;
+    if (!enabled && tab === 'photos') selectTab('lage');
   }
   let lbPhoto = null;
   function openLightbox(ph, src, cap) {
@@ -1713,6 +2348,7 @@
       offset = st.now - Date.now();
       const prev = S; S = st;
       onState(prev);
+      reportChatReceipts();
     } catch (e) {
       if (e.status === 401 || e.status === 404) authLost();
     } finally { refreshing = false; if (again) { again = false; refresh(); } }
@@ -1725,29 +2361,33 @@
 
     if (seenPhotos === null) { seenPhotos = new Set(S.photos.map((p) => p.id)); seenMsg = new Set(S.messages.map((m) => m.id)); }
     else {
-      for (const m of S.messages) if (!seenMsg.has(m.id)) { seenMsg.add(m.id); if (m.kind === 'admin') { toast(`Spielleitung: ${m.text}`, 8000); buzz([200, 100, 200]); } else toast(m.text, 4500); }
-      if (r !== 'runner') for (const ph of S.photos) if (!seenPhotos.has(ph.id)) { seenPhotos.add(ph.id); const p = S.players.find((x) => x.id === ph.pid); toast(`Neues Foto von ${p ? p.name : 'einem Runner'}`); }
+      for (const m of S.messages) if (!seenMsg.has(m.id)) { seenMsg.add(m.id); if (m.kind === 'admin') { toast(`Spielleitung: ${m.text}`, 8000); alertFeedback('event'); } else toast(m.text, 4500); }
+      if (r !== 'runner') for (const ph of S.photos) if (!seenPhotos.has(ph.id)) { seenPhotos.add(ph.id); const p = S.players.find((x) => x.id === ph.pid); toast(`Neues Foto von ${p ? p.name : 'einem Runner'}`); alertFeedback('message'); }
       for (const ph of S.photos) seenPhotos.add(ph.id);
     }
     if (prev && prev.game.status !== g.status) {
-      if (g.status === 'running') { nextSendAt = 0; releaseHandled = false; buzz([300, 100, 300]); }
-      if (g.status === 'ended') buzz([500, 150, 500]);
+      if (g.status === 'running') { nextSendAt = 0; releaseHandled = false; alertFeedback('event'); }
+      if (g.status === 'ended') alertFeedback('event');
       if (g.status === 'lobby') { seenPhotos = new Set(); photoSig = ''; localLastPhoto = 0; }
     }
     if (prev && (prev.settings.locationIntervalSec !== S.settings.locationIntervalSec || prev.self.live !== S.self.live)) nextSendAt = 0;
     if (prev?.settings.recordTrail && !S.settings.recordTrail) pendingTrail.length = 0;
     if (seenInbox === null) seenInbox = new Set((S.self.inbox || []).map((m) => m.id));
-    else for (const m of S.self.inbox || []) if (!seenInbox.has(m.id)) { seenInbox.add(m.id); toast(m.text, 6000); buzz(m.kind === 'bad' ? [400, 150, 400] : [150]); }
+    else for (const m of S.self.inbox || []) if (!seenInbox.has(m.id)) { seenInbox.add(m.id); toast(m.text, 6000); alertFeedback(m.kind === 'bad' ? 'alarm' : 'message'); }
     if (g.status === 'running' && !prev) releaseHandled = !(g.releaseAt && nowMs() < g.releaseAt);
-    if (prev && prevCaught === false && me().caught) buzz([600]);
+    if (prev && prevCaught === false && me().caught) alertFeedback('alarm');
     prevCaught = me().caught;
 
     if (!map) { initMap(); if (r !== 'admin' && !tracking) autoStart(); }
+    processChatUnread(prev);
     updateMap(); renderLage(); renderPlayers(); renderPhotos(); renderActions(); renderChat(); renderFreeze(); updateBanner();
     const newChat = (S.chat || []).filter((c) => c.pid !== me().id && !seenChat.has(c.id));
-    if (seenChat.size || !prev) for (const c of newChat) if (prev && tab !== 'chat') toast(`💬 ${c.name}: ${c.voice ? '🎙️ Sprachnachricht' : c.text}`, 5000);
+    if (seenChat.size || !prev) for (const c of newChat) if (prev && tab !== 'chat') {
+      toast(`💬 ${c.name}: ${c.voice ? '🎙️ Sprachnachricht' : c.text}`, 5000);
+      alertFeedback('message');
+    }
     for (const c of S.chat || []) seenChat.add(c.id);
-    $('#tabbtn-chat').textContent = newChat.length && tab !== 'chat' && prev ? `Chat (${newChat.length})` : 'Chat';
+    updateChatTabBadge();
   }
   async function autoStart() {
     try {
@@ -1764,6 +2404,7 @@
     document.addEventListener('pointerdown', unlockAudio, { once: true });
     for (const b of document.querySelectorAll('.dock > .tabs button')) b.addEventListener('click', () => selectTab(b.dataset.tab));
     $('#photoInput').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; onPhotoChosen(f); });
+    $('#desktopPhotoInput').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; onPhotoChosen(f); });
     $('#lbClose').addEventListener('click', () => $('#lightbox').close());
     $('#lightbox').addEventListener('click', (e) => { if (e.target === $('#lightbox')) $('#lightbox').close(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); if (tracking && !wakeLock) requestWake(); } });
@@ -1776,6 +2417,7 @@
     setInterval(tick, 1000);
   }
   function selectTab(name) {
+    if (name === 'photos' && S && !S.settings.photosEnabled) name = 'lage';
     tab = name;
     for (const b of document.querySelectorAll('.dock > .tabs button')) {
       const on = b.dataset.tab === name;
@@ -1783,7 +2425,7 @@
       $(`#tab-${b.dataset.tab}`).hidden = !on;
     }
     if (name === 'photos') { photoSig = ''; if (S) renderPhotos(); }
-    if (name === 'chat' && S) { $('#tabbtn-chat').textContent = 'Chat'; renderChat(true); }
+    if (name === 'chat' && S) { clearChatUnread(activeChatView); renderChat(true); }
   }
 
   if (TOKEN) startApp();
