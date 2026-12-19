@@ -71,7 +71,7 @@ let g = await api('/api/admin/games', { token: T, body: { name: 'Feat', settings
   locationIntervalSec: 10, spectatorDelaySec: 60, questsEnabled: false, pickupsEnabled: false,
   recordTrail: true, hunterCallEnabled: true,
   zoneEnabled: true, zonePolygon: [{ lat: 52.4, lng: 13.3 }, { lat: 52.4, lng: 13.5 }, { lat: 52.6, lng: 13.4 }],
-  abilities: { freeze: { start: 2, cooldownSec: 60 } },
+  abilities: { freeze: { start: 2, cooldownSec: 60 }, radar: { start: 1 } },
 } } });
 const C = g.code;
 const R = await api(`/api/g/${C}/join`, { acc: A.Rita.token, body: { role: 'runner' } });
@@ -319,6 +319,16 @@ await api(`/api/g/${C}/locations`, { token: H.token, body: { points: [
 ] } });
 const adminSpeedState = await api(`/api/g/${C}/state`, { token: T });
 ok(adminSpeedState.players.find((p) => p.name === 'Hans').loc.speedKmh > 0, 'Spielleitung erhält auch die aktuelle Geschwindigkeit der Hunter für den Hover-Tooltip');
+r = await api(`/api/g/${C}/ability`, { token: H.token, body: { key: 'radar' } });
+ok(r.ok, 'Hunter kann Radar für Live-Positionspings aktivieren');
+await api(`/api/g/${C}/location`, { token: R2.token, body: { lat: 52.501, lng: 13.402, acc: 5 } });
+const liveAdminState = await api(`/api/g/${C}/state`, { token: T });
+const liveAdminRunner = liveAdminState.players.find((player) => player.id === R2.id);
+ok(liveAdminRunner.trail.some((point) => point[4] === 'radar'), 'Spielleitung sieht jeden Radar-Live-Ping markiert im Verlauf');
+await stop(); await start();
+const livePersistedState = await api(`/api/g/${C}/state`, { token: T });
+ok(livePersistedState.players.find((player) => player.id === R2.id).trail.some((point) => point[4] === 'radar'),
+  'Markierungen von Live-Pings bleiben nach einem Serverneustart erhalten');
 
 console.log('Abklingzeit und Freeze-Immunität');
 r = await api(`/api/g/${C}/ability`, { token: R.token, body: { key: 'freeze' } });
@@ -372,6 +382,9 @@ ok(st.self.abilities.some((a) => a.key === 'shield') && !st.self.abilities.some(
 r = await api(`/api/g/${C}/caught`, { token: R.token, body: { playerId: R2.id, caught: true } });
 st = await api(`/api/g/${C}/state`, { token: T });
 ok(st.game.status === 'ended', 'Rita fängt Rolf -> alle gefangen -> Spiel vorbei');
+const replayState = await api(`/api/g/${C}/state`, { token: R.token });
+ok(replayState.players.find((player) => player.id === R2.id).trail.some((point) => point[4] === 'radar'),
+  'Alle Spieler sehen die aufgezeichneten Live-Pings im Replay nach Spielende');
 const lb = await api('/api/leaderboard');
 const rita = lb.rows.find((x) => x.username === 'Rita');
 ok(rita.badges.includes('turncoat') && rita.badges.includes('firstCatch') && rita.badges.includes('iceAge') === false, `Abzeichen für Rita: ${rita.badges.join(', ')}`);

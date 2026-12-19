@@ -895,11 +895,13 @@
       h('div', { class: 'dot' }), h('div', { class: 'nm', text: name }));
     return L.divIcon({ className: '', html: el.outerHTML, iconSize: [0, 0] });
   }
+  const livePingLabels = { photo: 'Foto zu spät', order: 'Fotobefehl', radar: 'Radar', ping: 'Peilung', rescue: 'Befreiung' };
   function trailTooltip(player, point) {
     const speed = point[3];
     return h('div', {},
       h('strong', {}, player.name),
       h('div', {}, `Zeit: ${new Date(point[2]).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`),
+      point[4] ? h('div', {}, `Live-Ping: ${livePingLabels[point[4]] || 'Live'}`) : null,
       speed == null ? h('div', {}, 'Geschwindigkeit: nicht verfügbar') : h('div', {}, `Geschwindigkeit: ca. ${speed.toFixed(1)} km/h`));
   }
   function popupFor(pid) {
@@ -978,12 +980,14 @@
       if (pts.length > 1) { if (!tr) { tr = L.polyline(pts, { color, weight: 3, opacity: 0.7 }).addTo(map); layers.trails.set(p.id, tr); } else tr.setLatLngs(pts); }
       else if (tr) { tr.remove(); layers.trails.delete(p.id); }
       let trailPointLayer = layers.trailPoints.get(p.id);
-      if (p.role === 'runner' && trail.length) {
-        const trailKey = trail.map((point) => point.join(',')).join(';');
+      const trailDisplayPoints = p.role === 'runner' ? trail : trail.filter((point) => point[4]);
+      if (trailDisplayPoints.length) {
+        const trailKey = trailDisplayPoints.map((point) => point.join(',')).join(';');
         if (!trailPointLayer || trailPointLayer._trailKey !== trailKey) {
           trailPointLayer?.remove();
-          trailPointLayer = L.layerGroup(trail.map((point) => L.circleMarker([point[0], point[1]], {
-            radius: 7, stroke: false, fill: true, fillOpacity: 0.01, interactive: true,
+          trailPointLayer = L.layerGroup(trailDisplayPoints.map((point) => L.circleMarker([point[0], point[1]], {
+            radius: point[4] ? 5 : 7, color: point[4] ? '#e53935' : color, weight: point[4] ? 2 : 0,
+            fill: true, fillColor: point[4] ? '#ff5252' : color, fillOpacity: point[4] ? 0.9 : 0.01, interactive: true,
           }).bindTooltip(trailTooltip(p, point), { direction: 'top', sticky: true }))).addTo(map);
           trailPointLayer._trailKey = trailKey;
           layers.trailPoints.set(p.id, trailPointLayer);
@@ -2144,7 +2148,7 @@
   }
 
   /* ---------------- Wiederholung nach Spielende ---------------- */
-  let replayTimer = null, replayLayers = [];
+  let replayTimer = null, replayLayers = [], replaySpeed = 1;
   function replayCard() {
     const g = S.game;
     if (!g.startedAt || !g.endedAt) return null;
@@ -2159,6 +2163,14 @@
         if (!pts.length) continue;
         const color = p.role === 'runner' ? '#0f8a4a' : p.converted ? '#8a3a0f' : '#c7301f';
         replayLayers.push(L.polyline(pts.map((x) => [x[0], x[1]]), { color, weight: 4, opacity: 0.85 }).addTo(map));
+        const livePoints = pts.filter((point) => point[4]);
+        if (livePoints.length > 1) replayLayers.push(L.polyline(livePoints.map((point) => [point[0], point[1]]), {
+          color: '#e53935', weight: 7, opacity: 0.5, dashArray: '1 8', lineCap: 'round',
+        }).addTo(map));
+        const latestLivePoint = livePoints.at(-1);
+        if (latestLivePoint) replayLayers.push(L.circleMarker([latestLivePoint[0], latestLivePoint[1]], {
+          radius: 5, color: '#e53935', weight: 2, fillColor: '#ff5252', fillOpacity: 0.9,
+        }).bindTooltip(trailTooltip(p, latestLivePoint), { direction: 'top', sticky: true }).addTo(map));
         const last = pts[pts.length - 1];
         replayLayers.push(L.circleMarker([last[0], last[1]], { radius: 7, color: '#14201a', weight: 2, fillColor: color, fillOpacity: 1 }).bindTooltip(p.name, { permanent: true, direction: 'top' }).addTo(map));
       }
@@ -2171,20 +2183,29 @@
         replayLayers.push(chatBubbleMarker(message, replayPosition).addTo(map));
       }
     };
+    const speed = h('select', { 'aria-label': 'Replay-Geschwindigkeit' },
+      ...[0.25, 0.5, 1, 2, 4].map((rate) => h('option', { value: String(rate) }, `${rate}×`)));
+    speed.value = String(replaySpeed);
+    speed.addEventListener('change', () => { replaySpeed = Number(speed.value); });
     const stopPlay = () => { if (replayTimer) clearInterval(replayTimer); replayTimer = null; };
     slider.addEventListener('input', () => { stopPlay(); replayActive = true; hideLive(true); draw(Number(slider.value)); });
     const play = h('button', { class: 'btn', onclick: () => {
       stopPlay(); replayActive = true; hideLive(true);
       let t = g.startedAt;
-      const step = Math.max(1000, (g.endedAt - g.startedAt) / 300); // ca. 30 Sekunden Abspieldauer
-      replayTimer = setInterval(() => { t = Math.min(g.endedAt, t + step); slider.value = String(t); draw(t); if (t >= g.endedAt) stopPlay(); }, 100);
+      const step = Math.max(1000, (g.endedAt - g.startedAt) / 300);
+      replayTimer = setInterval(() => {
+        t = Math.min(g.endedAt, t + step * replaySpeed);
+        slider.value = String(t); draw(t);
+        if (t >= g.endedAt) stopPlay();
+      }, 100);
     } }, '▶️ Abspielen');
     const back = h('button', { class: 'btn light', onclick: () => {
       stopPlay(); for (const l of replayLayers) l.remove(); replayLayers = [];
       replayActive = false; hideLive(false); updateChatBubbles();
     } }, 'Live-Ansicht');
     return card('stack', h('h3', {}, '🎬 Wiederholung'), h('p', { class: 'small muted' }, 'Spiel das ganze Spiel noch einmal auf der Karte ab.'),
-      h('div', { class: 'replay' }, slider, h('div', { class: 'row between' }, lbl, h('div', { class: 'row' }, play, back))));
+      h('div', { class: 'replay' }, slider, h('div', { class: 'row between' }, lbl,
+        h('div', { class: 'row replay-controls' }, h('label', {}, 'Geschwindigkeit ', speed), play, back))));
   }
   function hideLive(hide) {
     for (const coll of [layers.markers, layers.trails, layers.trailPoints, layers.circles, layers.chatBubbles]) for (const l of coll.values()) { if (hide) l.remove(); else l.addTo(map); }

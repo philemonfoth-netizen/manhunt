@@ -1199,8 +1199,9 @@ function liveReason(g, pl, now) {
     && now >= pl.rescueProgress.startedAt + g.settings.prisonRescueLiveDelaySec * 1000) {
     return { reason: 'rescue', until: pl.rescueProgress.startedAt + g.settings.prisonRescueSeconds * 1000 };
   }
-  if (pl.penalty) return { reason: pl.penalty.reason, until: null };
-  const r = effectOn(g, 'radar', pl.id, now) || effectOn(g, 'ping', pl.id, now);
+  if (pl.penalty && now >= (pl.penalty.since || 0)) return { reason: pl.penalty.reason, until: null };
+  const r = g.effects.find((effect) => ['radar', 'ping'].includes(effect.key)
+    && effect.targets.includes(pl.id) && effect.at <= now && effect.until > now);
   return r ? { reason: r.key, until: r.until } : null;
 }
 
@@ -1641,10 +1642,15 @@ function buildState(g, auth) {
           ...((t.role === 'runner' || isAdmin) && pts.length > 1 ? { speedKmh: speedKmh(visiblePoint(pts[pts.length - 2]), visiblePoint(last)) } : {}),
         };
         if (s.showTrail || s.recordTrail || ended || tracked || overview) {
-          const trailPoints = (tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300)).map(visiblePoint);
+          const recentPoints = tracked || ended || overview ? pts.slice(-1500) : pts.slice(-300);
+          const includedPoints = new Set(recentPoints);
+          if (ended || overview) for (const point of pts) if (point.liveReason) includedPoints.add(point);
+          const trailSources = [...includedPoints].sort((a, b) => a.ts - b.ts);
+          const trailPoints = trailSources.map(visiblePoint);
           trail = trailPoints.map((point, index) => {
             const previous = index > 0 ? trailPoints[index - 1] : null;
-            return [point.lat, point.lng, point.ts, t.role === 'runner' ? speedKmh(previous, point) : null];
+            const source = trailSources[index];
+            return [point.lat, point.lng, point.ts, t.role === 'runner' ? speedKmh(previous, point) : null, source.liveReason || null];
           });
         }
       }
@@ -1916,7 +1922,9 @@ async function exportAccount(a, res) {
       code: g.code, name: g.name, status: g.status, createdAt: g.createdAt, startedAt: g.startedAt, endedAt: g.endedAt,
       youCreated: owned, youCohost: cohost,
       you: mine.map((p) => ({ name: p.name, role: p.role, points: p.points, caught: p.caught, caughtAt: p.caughtAt, joinedAt: p.joinedAt, converted: !!p.converted })),
-      yourLocations: g.locations.filter((l) => pids.has(l.pid)).map(({ lat, lng, acc, ts }) => ({ lat, lng, acc, ts })),
+      yourLocations: g.locations.filter((l) => pids.has(l.pid)).map(({ lat, lng, acc, ts, liveReason }) => ({
+        lat, lng, acc, ts, ...(liveReason ? { liveReason } : {}),
+      })),
       yourPhotos: g.photos.filter((ph) => pids.has(ph.pid)).map((ph) => ({ id: ph.id, ts: ph.ts, quest: ph.quest, file: `fotos/${g.code}_${ph.id}.jpg` })),
       yourChat: g.chat.filter((c) => pids.has(c.pid)).map(({ ts, channel, text, voice }) => ({ ts, channel, text, voice: voice ? `sprachnachricht (${voice.dur} s)` : null })),
       settings: owned ? g.settings : undefined,
@@ -2601,7 +2609,7 @@ async function handleAdmin(req, res, url) {
 }
 
 /** Eine Position übernehmen (mit Anti-Cheat-Prüfung). Gibt false zurück, wenn sie verworfen wurde. */
-function acceptLocation(g, pl, lat, lng, acc, mock, ts = Date.now(), checkNow = true) {
+function acceptLocation(g, pl, lat, lng, acc, mock, ts = Date.now(), checkNow = true, liveReasonValue = null) {
   const s = g.settings;
   if (s.gameMode === 'prison' && pl.role === 'hunter' && isInsidePolygon(s.prisonPolygon, lat, lng)) {
     throw new HttpError(409, 'Hunter dürfen den Gefängnisbereich nicht betreten.');
@@ -2619,7 +2627,7 @@ function acceptLocation(g, pl, lat, lng, acc, mock, ts = Date.now(), checkNow = 
     const d = haversine(prevLoc.lat, prevLoc.lng, lat, lng);
     for (const q of pl.quests) if (q.status === 'active' && questDef(g, q.key).kind === 'distance' && ts >= q.start) q.dist = (q.dist || 0) + d;
   }
-  addLocation(g, { pid: pl.id, lat, lng, acc: Math.round(acc), ts });
+  addLocation(g, { pid: pl.id, lat, lng, acc: Math.round(acc), ts, liveReason: liveReasonValue });
   if (checkNow && g.status === 'running') {
     progressPrisonRescue(g, pl, ts);
     progressMissionAlarm(g, pl, ts);
@@ -3118,7 +3126,7 @@ async function handleGame(req, res, url, code, rest) {
     const interval = live ? g.settings.liveIntervalSec : g.settings.locationIntervalSec;
     const minGap = live ? 2000 : Math.max(5000, interval * 1000 * 0.8);
     if (pl.lastLoc && now - pl.lastLoc.ts < minGap) return sendJSON(res, 200, { ok: false, nextInMs: pl.lastLoc.ts + minGap - now, live: !!live });
-    acceptLocation(g, pl, lat, lng, acc, mock);
+    acceptLocation(g, pl, lat, lng, acc, mock, Date.now(), true, live?.reason || null);
     save(); notify(g.code);
     return sendJSON(res, 200, { ok: true, nextInMs: interval * 1000, live: !!live });
   }
@@ -3140,7 +3148,7 @@ async function handleGame(req, res, url, code, rest) {
     for (const x of pts) {
       if (pl.lastLoc && x.ts <= pl.lastLoc.ts) continue;
       try {
-        acceptLocation(g, pl, x.lat, x.lng, x.acc, x.mock, Math.min(x.ts, now), false);
+        acceptLocation(g, pl, x.lat, x.lng, x.acc, x.mock, Math.min(x.ts, now), false, liveReason(g, pl, x.ts)?.reason || null);
         accepted++;
         if (g.status === 'running') {
           progressPrisonRescue(g, pl, x.ts);
@@ -3382,7 +3390,8 @@ async function handleGame(req, res, url, code, rest) {
     if (b.lat !== undefined) {
       const { lat, lng, acc, mock } = parseLoc(b);
       await vpnGate(req, g, pl);
-      acceptLocation(g, pl, lat, lng, acc, mock);
+      const now = Date.now();
+      acceptLocation(g, pl, lat, lng, acc, mock, now, true, liveReason(g, pl, now)?.reason || null);
     }
     const me = pl.lastLoc;
     if (!me || Date.now() - me.ts > 60000) throw new HttpError(409, 'Deine Position ist zu alt. Warte auf GPS.');

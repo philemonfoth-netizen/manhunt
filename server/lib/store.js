@@ -25,6 +25,8 @@ class Store {
       );
       CREATE INDEX IF NOT EXISTS loc_game ON locations (game, ts);
     `);
+    const locationColumns = new Set(this.db.prepare('PRAGMA table_info(locations)').all().map((column) => column.name));
+    if (!locationColumns.has('live_reason')) this.db.exec('ALTER TABLE locations ADD COLUMN live_reason TEXT');
     this.q = {
       kvGet: this.db.prepare('SELECT v FROM kv WHERE k = ?'),
       kvSet: this.db.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'),
@@ -32,7 +34,7 @@ class Store {
       gameDel: this.db.prepare('DELETE FROM games WHERE code = ?'),
       accSet: this.db.prepare('INSERT INTO accounts (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
       accDel: this.db.prepare('DELETE FROM accounts WHERE id = ?'),
-      locAdd: this.db.prepare('INSERT INTO locations (game, pid, lat, lng, acc, ts) VALUES (?, ?, ?, ?, ?, ?)'),
+      locAdd: this.db.prepare('INSERT INTO locations (game, pid, lat, lng, acc, ts, live_reason) VALUES (?, ?, ?, ?, ?, ?, ?)'),
       locDelGame: this.db.prepare('DELETE FROM locations WHERE game = ?'),
       locDelPid: this.db.prepare('DELETE FROM locations WHERE game = ? AND pid = ?'),
       locTrim: this.db.prepare('DELETE FROM locations WHERE game = ? AND ts < ?'),
@@ -47,9 +49,9 @@ class Store {
       games[r.code] = JSON.parse(r.json); games[r.code].locations = [];
       this.written.set('g:' + r.code, r.json);
     }
-    for (const r of this.db.prepare('SELECT game, pid, lat, lng, acc, ts FROM locations ORDER BY id').iterate()) {
+    for (const r of this.db.prepare('SELECT game, pid, lat, lng, acc, ts, live_reason FROM locations ORDER BY id').iterate()) {
       const g = games[r.game];
-      if (g) g.locations.push({ pid: r.pid, lat: r.lat, lng: r.lng, acc: r.acc, ts: r.ts });
+      if (g) g.locations.push({ pid: r.pid, lat: r.lat, lng: r.lng, acc: r.acc, ts: r.ts, liveReason: r.live_reason || null });
     }
     for (const r of this.db.prepare('SELECT id, json FROM accounts').all()) {
       accounts[r.id] = JSON.parse(r.json);
@@ -68,7 +70,7 @@ class Store {
     this.db.exec('BEGIN');
     try {
       for (const g of Object.values(old.games || {})) {
-        for (const l of g.locations || []) this.q.locAdd.run(g.code, l.pid, l.lat, l.lng, l.acc || 0, l.ts);
+        for (const l of g.locations || []) this.q.locAdd.run(g.code, l.pid, l.lat, l.lng, l.acc || 0, l.ts, l.liveReason || null);
         const { locations, ...rest } = g;
         this.q.gameSet.run(g.code, JSON.stringify(rest));
       }
@@ -108,7 +110,7 @@ class Store {
     return writes.length;
   }
 
-  addLocation(code, l) { this.q.locAdd.run(code, l.pid, l.lat, l.lng, l.acc, l.ts); }
+  addLocation(code, l) { this.q.locAdd.run(code, l.pid, l.lat, l.lng, l.acc, l.ts, l.liveReason || null); }
   deleteLocations(code, pid) { if (pid) this.q.locDelPid.run(code, pid); else this.q.locDelGame.run(code); }
   trimLocations(code, beforeTs) { this.q.locTrim.run(code, beforeTs); }
   close() { this.db.close(); }
