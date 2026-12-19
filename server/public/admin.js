@@ -45,6 +45,7 @@
     ] },
     { group: 'Standort', items: [
       { k: 'locationIntervalSec', t: 'num', label: 'Standort-Intervall (Sekunden)', hint: 'So oft wird der Standort normal geteilt. 60 = jede Minute.' },
+      { k: 'headquartersHunterId', t: 'headquarters', label: 'Headquarter-Hunter', hint: 'Der gewählte Hunter muss keinen Standort freigeben. Nur in der Lobby änderbar.' },
       { k: 'recordTrail', t: 'bool', label: 'Wegerfassung aktivieren', hint: 'GPS-Positionen werden gesammelt und beim nächsten Standort-Ping gebündelt als Wegverlauf übertragen.' },
       { k: 'headStartMin', t: 'num', label: 'Vorsprung für Runner (Minuten)', hint: 'Hunter sehen die Runner erst nach dieser Zeit. 0 = aus.' },
       { k: 'fuzzMeters', t: 'num', label: 'Standort verwischen (Meter)', hint: 'Hunter sehen die Runner nur ungefähr, um bis zu X Meter versetzt. 0 = aus.' },
@@ -134,7 +135,7 @@
 
   const TEAM = { runner: 'Runner', hunter: 'Hunter', any: 'Beide' };
   let uid = 0;
-  function settingsForm(values, place = null) {
+  function settingsForm(values, place = null, hunterPlayers = [], gameStatus = 'lobby') {
     const inputs = {}; const nested = {};
     let placeVal = place ? { ...place } : null;
     const root = h('div', { class: 'stack' });
@@ -166,6 +167,19 @@
           const i = h('input', { type: 'number', id, value: values[f.k], step: f.step || '1', inputmode: 'decimal' });
           inputs[f.k] = i;
           inner.append(h('div', { class: 'field-num' }, h('label', { for: id }, f.label), i, f.hint && h('div', { class: 'hint' }, f.hint)));
+        } else if (f.t === 'headquarters') {
+          const i = h('select', { id, disabled: gameStatus === 'running' || hunterPlayers.length === 0 },
+            h('option', { value: '', selected: !values[f.k] }, 'Kein Headquarter ausgewählt'),
+            hunterPlayers.map((player) => h('option', {
+              value: player.id, selected: values[f.k] === player.id,
+            }, player.name)));
+          inputs[f.k] = i;
+          const hint = gameStatus === 'running'
+            ? 'Während einer laufenden Runde ist die Auswahl gesperrt.'
+            : hunterPlayers.length
+              ? f.hint
+              : 'Sobald ein Hunter der Runde beigetreten ist, kannst du ihn hier auswählen.';
+          inner.append(h('div', { class: 'field-num wide' }, h('label', { for: id }, f.label), i, h('div', { class: 'hint' }, hint)));
         } else if (f.t === 'select') {
           const i = h('select', { id }, f.options.map(([v, l]) => h('option', { value: v, selected: values[f.k] === v }, l)));
           inputs[f.k] = i;
@@ -625,7 +639,7 @@
     if (openPlayers.has(g.code)) { const slot = h('div'); card.append(h('hr'), slot); playersBox(g).then((b) => slot.replaceWith(b)); }
     if (openPhotos.has(g.code)) { const slot = h('div'); card.append(h('hr'), slot); photosBox(g).then((b) => slot.replaceWith(b)); }
     if (openEdit.has(g.code)) {
-      const form = settingsForm(g.settings, g.place);
+      const form = settingsForm(g.settings, g.place, g.hunterPlayers, g.status);
       const name = h('input', { type: 'text', value: g.name, maxlength: '40' });
       card.append(
         h('hr'), h('div', {}, h('label', {}, 'Name'), name), form.el,

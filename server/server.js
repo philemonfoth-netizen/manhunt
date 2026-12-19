@@ -101,6 +101,7 @@ const DEFAULTS = {
   fuzzMeters: 0,                 // Standort für Hunter um bis zu X Meter verwischen (0 = aus)
   huntersVisibleToHunters: true, // Hunter sehen sich gegenseitig
   huntersVisibleToRunners: false,// Runner sehen die Hunter
+  headquartersHunterId: '',      // Dieser Hunter muss keinen Standort teilen
   runnersVisibleToRunners: true, // Runner sehen sich gegenseitig
   showDistance: true,            // Hunter sehen Entfernung + Richtung zum nächsten Runner
   photosEnabled: true,           // Foto-Aufforderungen
@@ -184,6 +185,10 @@ function sanitizeSettings(input, base = DEFAULTS) {
   for (const key of Object.keys(DEFAULTS)) {
     if (!(key in input) || key === 'abilities' || key === 'quests' || key === 'customQuests' || key === 'zonePolygon' || key === 'prisonPolygon' || key === 'missions' || key === 'missionLocations') continue;
     const v = input[key];
+    if (key === 'headquartersHunterId') {
+      out[key] = typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : '';
+      continue;
+    }
     if (ENUMS[key]) { if (ENUMS[key].includes(v)) out[key] = v; }
     else if (typeof DEFAULTS[key] === 'boolean') out[key] = toBool(v);
     else {
@@ -681,10 +686,12 @@ function checkBadges(a, pl) {
 /* ------------------------------------------------------------------ */
 function newGame(name, settings, owner = null) {
   const code = newCode();
+  const gameSettings = sanitizeSettings(settings);
+  gameSettings.headquartersHunterId = '';
   db.games[code] = {
     code, name, status: 'lobby', createdAt: Date.now(), startedAt: null, endedAt: null,
     ownerId: owner ? owner.id : null, ownerName: owner ? owner.username : null, cohosts: [], banned: [], place: null,
-    settings: sanitizeSettings(settings), players: {}, locations: [], photos: [], messages: [],
+    settings: gameSettings, players: {}, locations: [], photos: [], messages: [],
     effects: [], pickups: [], nextPickupAt: 0, chat: [], privateMessages: [], callParticipants: {}, callSignals: [], directCalls: [], _byPid: new Map(),
   };
   save();
@@ -719,6 +726,7 @@ const runnersOf = (g) => Object.values(g.players).filter((p) => p.role === 'runn
 const originalRunners = (g) => Object.values(g.players).filter((p) => p.role === 'runner' || p.converted);
 const isPlaying = (p) => p.role === 'runner' || p.role === 'hunter';
 const huntersOf = (g) => Object.values(g.players).filter((p) => p.role === 'hunter');
+const isHeadquartersHunter = (g, pl) => !!pl && pl.role === 'hunter' && g.settings.headquartersHunterId === pl.id;
 const abilityCfg = (g, k) => g.settings.abilities[k] || { enabled: false };
 const usableBy = (k, role) => ABILITIES[k] && (ABILITIES[k].team === role || ABILITIES[k].team === 'any');
 
@@ -2262,6 +2270,7 @@ function adminSummary(g, mgr = null) {
   return {
     code: g.code, name: g.name, status: g.status, createdAt: g.createdAt, startedAt: g.startedAt, endedAt: g.endedAt,
     settings: g.settings, runners: ps.filter((p) => p.role === 'runner').length, hunters: ps.filter((p) => p.role === 'hunter').length,
+    hunterPlayers: ps.filter((p) => p.role === 'hunter').map(({ id, name }) => ({ id, name })),
     caught: ps.filter((p) => p.caught || p.converted).length, photos: g.photos.length,
     spectators: ps.filter((p) => p.role === 'spectator').length,
     flagged: ps.filter((p) => p.flags && (p.flags.vpn || p.flags.spoof)).map((p) => ({ id: p.id, name: p.name, flags: p.flags })),
@@ -2293,6 +2302,7 @@ function setPlace(g, pl) {
 }
 function banPlayer(g, pl) {
   delete g.players[pl.id]; clearLocations(g, pl.id); g.photos = g.photos.filter((x) => x.pid !== pl.id);
+  if (g.settings.headquartersHunterId === pl.id) g.settings.headquartersHunterId = '';
   g.banned ||= [];
   if (pl.accountId && !g.banned.includes(pl.accountId)) g.banned.push(pl.accountId);
   pushMsg(g, `🚫 ${pl.name} wurde aus der Runde entfernt und gesperrt.`);
@@ -2461,15 +2471,38 @@ async function handleAdmin(req, res, url) {
   if (!act && m === 'PATCH') {
     const b = await readJSON(req);
     if (playing && g.status !== 'lobby' && b.settings) throw new HttpError(403, `${PLAYING_ADMIN} Einstellungen nur in der Lobby.`);
+    let updatedSettings = null;
+    if (b.settings) {
+      updatedSettings = sanitizeSettings(b.settings, g.settings);
+      const headquartersId = updatedSettings.headquartersHunterId;
+      if (headquartersId && g.players[headquartersId]?.role !== 'hunter') {
+        throw new HttpError(400, 'Das Headquarter muss ein vorhandener Hunter sein.');
+      }
+      if (g.status === 'running' && headquartersId !== g.settings.headquartersHunterId) {
+        throw new HttpError(409, 'Das Headquarter kann während einer laufenden Runde nicht geändert werden.');
+      }
+    }
     if (g.status === 'running' && b.settings) {
-      const updated = sanitizeSettings(b.settings, g.settings);
-      const fixedDuringGame = ['gameMode', 'prisonPolygon', 'prisonRescueSeconds', 'prisonRescueLiveEnabled', 'prisonRescueLiveDelaySec', 'missions', 'missionLocations'];
-      if (fixedDuringGame.some((key) => JSON.stringify(updated[key]) !== JSON.stringify(g.settings[key]))) {
+      const fixedDuringGame = ['gameMode', 'prisonPolygon', 'prisonRescueSeconds', 'prisonRescueLiveEnabled', 'prisonRescueLiveDelaySec', 'missions', 'missionLocations', 'headquartersHunterId'];
+      if (fixedDuringGame.some((key) => JSON.stringify(updatedSettings[key]) !== JSON.stringify(g.settings[key]))) {
         throw new HttpError(409, 'Spielmodus, Gefängnisbereich und Missionen können während einer laufenden Runde nicht geändert werden.');
       }
     }
     if (b.name !== undefined) g.name = cleanText(b.name, 40) || g.name;
-    if (b.settings) g.settings = sanitizeSettings(b.settings, g.settings);
+    if (updatedSettings) {
+      const previousHeadquartersId = g.settings.headquartersHunterId;
+      g.settings = updatedSettings;
+      if (previousHeadquartersId !== updatedSettings.headquartersHunterId) {
+        if (previousHeadquartersId && g.players[previousHeadquartersId]) {
+          g.players[previousHeadquartersId].lastLoc = null;
+          clearLocations(g, previousHeadquartersId);
+        }
+        if (updatedSettings.headquartersHunterId && g.players[updatedSettings.headquartersHunterId]) {
+          g.players[updatedSettings.headquartersHunterId].lastLoc = null;
+          clearLocations(g, updatedSettings.headquartersHunterId);
+        }
+      }
+    }
     if (b.place !== undefined) setPlace(g, b.place);
     save(); notify(g.code);
     return sendJSON(res, 200, adminSummary(g, mgr));
@@ -2487,7 +2520,12 @@ async function handleAdmin(req, res, url) {
       purgeGameMedia(g); g.photosPurgedAt = Date.now();
     }
     else if (act === 'announce') { const t = cleanText(b.text, 300); if (!t) throw new HttpError(400, 'Nachricht fehlt'); pushMsg(g, t, 'admin'); }
-    else if (act === 'kick') { delete g.players[b.playerId]; clearLocations(g, b.playerId); g.photos = g.photos.filter((x) => x.pid !== b.playerId); }
+    else if (act === 'kick') {
+      delete g.players[b.playerId];
+      clearLocations(g, b.playerId);
+      g.photos = g.photos.filter((x) => x.pid !== b.playerId);
+      if (g.settings.headquartersHunterId === b.playerId) g.settings.headquartersHunterId = '';
+    }
     else if (act === 'ban') {
       // Entfernen und sperren: kann mit diesem Account nicht wieder beitreten
       const pl = g.players[b.playerId];
@@ -3070,6 +3108,7 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'location' && m === 'POST') {
     if (!pl) throw new HttpError(403, 'Nur für Spieler');
     if (g.status !== 'running') throw new HttpError(409, 'Das Spiel läuft gerade nicht');
+    if (isHeadquartersHunter(g, pl)) throw new HttpError(409, 'Als Headquarter-Hunter musst du keinen Standort teilen.');
     if (pl.caught && !(g.settings.gameMode === 'prison' && pl.role === 'runner')) throw new HttpError(409, 'Du bist gefangen');
     const b = await readJSON(req);
     const { lat, lng, acc, mock } = parseLoc(b);
@@ -3088,6 +3127,7 @@ async function handleGame(req, res, url, code, rest) {
   if (rest === 'locations' && m === 'POST') {
     if (!pl) throw new HttpError(403, 'Nur für Spieler');
     if (g.status !== 'running') throw new HttpError(409, 'Das Spiel läuft gerade nicht');
+    if (isHeadquartersHunter(g, pl)) throw new HttpError(409, 'Als Headquarter-Hunter musst du keinen Standort teilen.');
     if (pl.caught && !(g.settings.gameMode === 'prison' && pl.role === 'runner')) throw new HttpError(409, 'Du bist gefangen');
     const b = await readJSON(req);
     if (!Array.isArray(b.points)) throw new HttpError(400, 'points fehlt');

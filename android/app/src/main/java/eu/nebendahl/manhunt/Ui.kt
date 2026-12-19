@@ -474,11 +474,17 @@ private fun StatusBanners(st: GameState, serverNow: Long, openPhotos: () -> Unit
                     else Banner("Nächstes Foto in ${fmtDur(pd.nextDue - serverNow)}")
                 }
                 val f = fix
+                val headquarters = s.headquartersHunterId == st.self.id
                 if (st.self.role == "runner" && s.zoneEnabled && f != null &&
                     haversine(f.lat, f.lng, s.zoneLat, s.zoneLng) > s.zoneRadiusM
                 ) Banner("⚠️ Du bist außerhalb der Spielzone!", BannerKind.Error)
-                val gps = if (f == null) "Suche GPS …" else "GPS ±${f.acc.toInt()} m"
+                val gps = when {
+                    headquarters -> "Headquarter-Hunter"
+                    f == null -> "Suche GPS …"
+                    else -> "GPS ±${f.acc.toInt()} m"
+                }
                 val sent = when {
+                    headquarters -> "Standortfreigabe nicht erforderlich"
                     !st.shouldShare() -> "dein Standort wird nicht geteilt"
                     lastSent == null -> "noch nichts gesendet"
                     else -> "gesendet ${ago(System.currentTimeMillis() - lastSent!!)}"

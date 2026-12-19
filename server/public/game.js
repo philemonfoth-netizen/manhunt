@@ -376,7 +376,8 @@
 
   const me = () => S.self;
   const isPlayer = () => S && (S.self.role === 'runner' || S.self.role === 'hunter');
-  const shouldShare = () => S && S.game.status === 'running' && (!S.self.caught || (S.settings.gameMode === 'prison' && S.self.role === 'runner')) && isPlayer()
+  const isHeadquartersHunter = () => !!(S && S.self.role === 'hunter' && S.settings.headquartersHunterId === S.self.id);
+  const shouldShare = () => S && !isHeadquartersHunter() && S.game.status === 'running' && (!S.self.caught || (S.settings.gameMode === 'prison' && S.self.role === 'runner')) && isPlayer()
     && (S.self.role === 'runner' || S.settings.huntersVisibleToHunters || S.settings.huntersVisibleToRunners);
 
   /* --- Ton, Vibration, Bildschirm wach --- */
@@ -439,11 +440,22 @@
     if (S) renderLage();
   }
   function startTracking() {
+    if (isHeadquartersHunter()) { toast('Als Headquarter-Hunter musst du keinen Standort freigeben.'); return; }
     unlockAudio();
     if (!('geolocation' in navigator)) { geoErr = 'Dein Browser unterstützt keinen Standort.'; renderLage(); return; }
     if (watchId == null) watchId = navigator.geolocation.watchPosition(onFix, onGeoErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
     tracking = true; nextSendAt = 0;
     requestWake(); renderLage();
+  }
+  function stopTracking() {
+    if (watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    tracking = false;
+    pendingTrail.length = 0;
+    lastFix = null;
+    layers.self?.remove(); layers.self = null;
+    layers.selfAcc?.remove(); layers.selfAcc = null;
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   }
   function freshFix() {
     const maxAge = S && S.self.live ? 4000 : 20000;
@@ -1315,6 +1327,9 @@
   }
   function trackingCard() {
     const r = me().role, s = S.settings;
+    if (isHeadquartersHunter()) {
+      return card('ok stack', h('h3', {}, 'Headquarter-Hunter'), h('p', {}, 'Du musst deinen Standort nicht freigeben. Standort-Pings und Wegerfassung sind für dich deaktiviert.'));
+    }
     if (!tracking) {
       const why = r === 'runner' ? `Dein Standort geht alle ${fmtInterval(s.locationIntervalSec)} an die Hunter.`
         : shouldShareRole() ? 'Dein Standort wird mit den anderen geteilt, wie in den Spielregeln eingestellt.' : 'So siehst du dich selbst auf der Karte und die Entfernung zu den Runnern.';
@@ -1326,7 +1341,8 @@
     if (shouldShare()) kids.splice(2, 0, h('p', {}, 'Nächstes Update in ', clk('until', nextSendAt || nowMs())));
     return card('ok', ...kids);
   }
-  const shouldShareRole = () => me().role === 'runner' || S.settings.huntersVisibleToHunters || S.settings.huntersVisibleToRunners;
+  const shouldShareRole = () => !isHeadquartersHunter()
+    && (me().role === 'runner' || S.settings.huntersVisibleToHunters || S.settings.huntersVisibleToRunners);
   function photoCard() {
     const g = S.game;
     if (g.status === 'lobby') return card('', h('h3', {}, 'Fotos'), h('p', {}, `Nach dem Start fragt dich das Spiel alle ${S.settings.photoIntervalMin} Minuten nach einem Foto.`));
@@ -1967,6 +1983,13 @@
       }));
     sidebar.replaceChildren(head, nav);
   }
+  function scrollChatToLatest(container) {
+    const feed = container.querySelector('.chat-feed');
+    if (!feed) return;
+    const scroll = () => { feed.scrollTop = feed.scrollHeight; };
+    scroll();
+    requestAnimationFrame(scroll);
+  }
   function renderPrivateChat() {
     const workspace = ensureChatWorkspace();
     const main = workspace?.querySelector('#chatMain');
@@ -1995,6 +2018,7 @@
         chatThemeToggle()),
       items.length ? h('ul', { class: 'chat chat-feed' }, items) : h('div', { class: 'chat-empty' }, 'Noch keine privaten Nachrichten. Schreib die erste Nachricht.'),
       chatComposer(input, send)));
+    scrollChatToLatest(main);
     renderChatSidebar();
     updateCallCard();
     reportChatReceipts();
@@ -2094,6 +2118,7 @@
         : chatChannel === 'all' ? 'Noch keine Nachrichten. Starte die Unterhaltung.' : 'Noch keine Nachrichten. Schreib deinem Team.'),
       chatChannel === 'all' && me().role === 'spectator' ? h('p', { class: 'small muted' }, 'Als Zuschauer liest du hier nur mit.') : null,
       canWrite ? chatComposer(input, send, me().role !== 'admin' && S.settings.voiceEnabled ? rec : null) : null));
+    scrollChatToLatest(main);
     updateCallCard();
     reportChatReceipts();
   }
@@ -2369,6 +2394,7 @@
   }
   function onState(prev) {
     const g = S.game, r = me().role;
+    if (isHeadquartersHunter() && tracking) stopTracking();
     $('#gameName').textContent = g.name;
     const chip = $('#roleChip'); chip.hidden = false; chip.textContent = roleName(r);
     const pill = $('#statusPill'); pill.hidden = false; pill.textContent = { lobby: 'Lobby', running: 'Läuft', ended: 'Beendet' }[g.status];
@@ -2404,6 +2430,7 @@
     updateChatTabBadge();
   }
   async function autoStart() {
+    if (isHeadquartersHunter()) return;
     try {
       if (navigator.permissions && navigator.permissions.query) {
         const st = await navigator.permissions.query({ name: 'geolocation' });

@@ -49,6 +49,23 @@ const admin = await account('ProfImpossible', 'test');
 const T = admin.adminToken;
 const A = {}; for (const n of ['Rita', 'Rolf', 'Hans', 'Zoe', 'Alex']) A[n] = await account(n);
 
+console.log('Headquarter-Hunter ohne Standortfreigabe');
+const ghq = await api('/api/admin/games', { token: T, body: { name: 'Headquarter-Test', settings: { questsEnabled: false, pickupsEnabled: false } } });
+const hqRunner = await api(`/api/g/${ghq.code}/join`, { acc: A.Rita.token, body: { role: 'runner' } });
+const hqHunter = await api(`/api/g/${ghq.code}/join`, { acc: A.Hans.token, body: { role: 'hunter' } });
+r = await api(`/api/admin/games/${ghq.code}`, { method: 'PATCH', token: T, body: { settings: { ...ghq.settings, headquartersHunterId: hqHunter.id } } });
+ok(r.settings.headquartersHunterId === hqHunter.id && r.hunterPlayers.some((player) => player.id === hqHunter.id),
+  'Spielleitung kann in den Einstellungen einen beigetretenen Hunter als Headquarter wählen');
+r = await api(`/api/admin/games/${ghq.code}`, { method: 'PATCH', token: T, body: { settings: { ...r.settings, headquartersHunterId: hqRunner.id } } });
+ok(r.http === 400, 'Runner können nicht als Headquarter-Hunter ausgewählt werden');
+await api(`/api/admin/games/${ghq.code}/start`, { token: T, body: {} });
+r = await api(`/api/g/${ghq.code}/location`, { token: hqHunter.token, body: { lat: 52.5, lng: 13.4, acc: 5 } });
+ok(r.http === 409 && /Headquarter-Hunter/.test(r.error), 'Server nimmt für den Headquarter-Hunter keine Standort-Pings an');
+r = await api(`/api/g/${ghq.code}/locations`, { token: hqHunter.token, body: { points: [{ lat: 52.5, lng: 13.4, acc: 5, ts: Date.now() }] } });
+ok(r.http === 409, 'Server nimmt auch keinen nachgereichten Wegverlauf des Headquarter-Hunters an');
+ok(!(await api(`/api/g/${ghq.code}/state`, { token: hqRunner.token })).players.find((player) => player.id === hqHunter.id).loc,
+  'Headquarter-Hunter wird ohne Standort auf der Karte dargestellt');
+
 console.log('SQLite + Neustart');
 let g = await api('/api/admin/games', { token: T, body: { name: 'Feat', settings: {
   locationIntervalSec: 10, spectatorDelaySec: 60, questsEnabled: false, pickupsEnabled: false,

@@ -50,6 +50,7 @@ data class Settings(
     val huntersVisibleToHunters: Boolean,
     val huntersVisibleToRunners: Boolean,
     val runnersVisibleToRunners: Boolean,
+    val headquartersHunterId: String? = null,
     val photosEnabled: Boolean,
     val photoIntervalMin: Int,
     val caughtEnabled: Boolean,
@@ -571,6 +572,7 @@ fun parseState(j: JSONObject): GameState {
             showDistance = s.optBoolean("showDistance", true),
             huntersVisibleToHunters = s.optBoolean("huntersVisibleToHunters", true),
             huntersVisibleToRunners = s.optBoolean("huntersVisibleToRunners", false),
+            headquartersHunterId = s.optString("headquartersHunterId").takeIf { it.isNotBlank() },
             runnersVisibleToRunners = s.optBoolean("runnersVisibleToRunners", true),
             photosEnabled = s.optBoolean("photosEnabled", true),
             photoIntervalMin = s.optInt("photoIntervalMin", 15),
@@ -666,11 +668,13 @@ fun GameState.isPlayer(): Boolean = self.role == "runner" || self.role == "hunte
 
 /** Soll das Handy den eigenen Standort an den Server schicken? */
 fun GameState.shouldShare(): Boolean =
-    game.status == "running" && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer() &&
+    game.status == "running" && settings.headquartersHunterId != self.id
+        && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer() &&
         (self.role == "runner" || settings.huntersVisibleToHunters || settings.huntersVisibleToRunners)
 
 /** Braucht die App überhaupt GPS (Teilen oder eigene Position/Entfernung anzeigen)? */
-fun GameState.needsGps(): Boolean = game.status == "running" && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer()
+fun GameState.needsGps(): Boolean = settings.headquartersHunterId != self.id
+    && game.status == "running" && (!self.caught || (gameplay.mode == "prison" && self.role == "runner")) && isPlayer()
 
 data class PhotoDue(val overdue: Boolean, val prevDue: Long, val nextDue: Long)
 
