@@ -7,6 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+SERVER_URL="${1:-https://manhunt.nebendahl.eu}"
+
 docker build -t manhunt-apk-builder .
 
 run() {
@@ -33,7 +35,7 @@ PROPS
   chmod 600 keystore.properties
 fi
 
-run gradle --no-daemon assembleRelease
+run gradle --no-daemon "-PserverUrl=$SERVER_URL" assembleRelease
 mkdir -p out
 cp app/build/outputs/apk/release/app-release.apk out/manhunt.apk
 

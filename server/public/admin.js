@@ -507,6 +507,7 @@
       if (b.dataset.tab === 'gallery') loadGallery();
       if (b.dataset.tab === 'storage') loadStorage();
       if (b.dataset.tab === 'reports') loadReports();
+      if (b.dataset.tab === 'extensions') loadExtensions();
     });
   }
 
@@ -789,6 +790,64 @@
           } }, 'Alle Fotos löschen')),
       );
     } catch (e) { box.replaceChildren(h('p', { class: 'err' }, e.message)); }
+  }
+
+  async function loadExtensions() {
+    const box = $('#tab-extensions');
+    try {
+      const { extensions } = await api('/api/admin/extensions', { token });
+      const files = h('input', { type: 'file', accept: '.js,.css,.json,.png,.webp', multiple: true });
+      const folder = h('input', { type: 'file', accept: '.js,.css,.json,.png,.webp', multiple: true });
+      folder.setAttribute('webkitdirectory', '');
+      folder.setAttribute('directory', '');
+      const status = h('span', { class: 'small muted' }, 'Keine Dateien ausgewählt.');
+      const upload = h('button', { class: 'btn', type: 'button' }, 'Erweiterung installieren');
+      const updateCount = () => {
+        const selected = [...files.files, ...folder.files];
+        status.textContent = selected.length ? `${selected.length} Datei(en) ausgewählt.` : 'Keine Dateien ausgewählt.';
+      };
+      files.addEventListener('change', updateCount);
+      folder.addEventListener('change', updateCount);
+      upload.addEventListener('click', async () => {
+        const selected = [...files.files, ...folder.files];
+        if (!selected.length) { toast('Wähle eine JavaScript-Datei oder einen Plugin-Ordner aus.'); return; }
+        if (!confirm('Achtung: JavaScript-Erweiterungen werden in den Browsern aller Spielteilnehmer ausgeführt und können auf deren Spielansicht und Browserdaten zugreifen. Installiere nur eigenen, geprüften Code. Fortfahren?')) return;
+        const body = new FormData();
+        for (const file of selected) {
+          body.append('path', file.webkitRelativePath || file.name);
+          body.append('file', file, file.name);
+        }
+        upload.disabled = true;
+        try {
+          const response = await fetch('/api/admin/extensions', { method: 'POST', headers: { 'x-token': token }, body });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(result.error || `Fehler ${response.status}`);
+          toast(`„${result.extension.name}“ installiert. Aktive Spiele laden das Plugin automatisch.`);
+          loadExtensions();
+        } catch (error) { toast(error.message); }
+        finally { upload.disabled = false; }
+      });
+      box.replaceChildren(
+        h('div', { class: 'card stack' },
+          h('h2', {}, 'Erweiterungen'),
+          h('p', { class: 'err' }, 'Sicherheitswarnung: Plugins sind beliebiger JavaScript-Code und werden ohne Sandbox in den Browsern aller Spielteilnehmer ausgeführt. Sie können Spielinhalte und Browserdaten lesen oder verändern. Nur selbst geprüfte, vertrauenswürdige Erweiterungen installieren.'),
+          h('p', { class: 'small muted' }, 'Eine einzelne .js-Datei (optional gleichnamige .css-Datei) ist sofort installierbar; die Plugin-ID ist der Dateiname ohne Endung, kleingeschrieben und mit Bindestrichen statt Sonderzeichen. Für einen Ordner wähle den Ordner mit manifest.json, Einstiegsskript und optionalem Stylesheet. Änderungen und Löschungen werden in laufenden Spielen automatisch übernommen; ein Serverneustart ist nicht nötig.'),
+          h('div', {}, h('label', {}, 'Datei(en)'), files),
+          h('div', {}, h('label', {}, 'Oder Plugin-Ordner'), folder),
+          h('div', { class: 'row' }, upload, status)),
+        h('div', { class: 'card stack' },
+          h('h2', {}, `Installiert (${extensions.length})`),
+          extensions.length ? h('ul', { class: 'plist' }, extensions.map((extension) => h('li', {},
+            h('div', { class: 'grow' },
+              h('div', { class: 'name' }, extension.name),
+              h('div', { class: 'small muted' }, `ID: ${extension.id} · Version ${extension.version} · ${extension.style ? 'JavaScript + CSS' : 'JavaScript'}`)),
+            h('button', { class: 'btn small hunter', onclick: async () => {
+              if (!confirm(`Erweiterung „${extension.name}“ wirklich entfernen? Aktive Spiele übernehmen das beim nächsten Abgleich.`)) return;
+              try { await api(`/api/admin/extensions/${encodeURIComponent(extension.id)}`, { method: 'DELETE', token }); toast('Erweiterung entfernt.'); loadExtensions(); }
+              catch (error) { toast(error.message); }
+            } }, 'Entfernen')))) : h('p', { class: 'muted' }, 'Noch keine Erweiterungen installiert.')),
+      );
+    } catch (error) { box.replaceChildren(h('p', { class: 'err' }, error.message)); }
   }
 
   async function start() {

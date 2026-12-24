@@ -36,6 +36,16 @@ async function api(p, { method, body, token, acc, headers = {}, raw } = {}) {
   let j = {}; try { j = await r.json(); } catch {}
   return { http: r.status, ...j };
 }
+async function uploadExtension(token, files) {
+  const form = new FormData();
+  for (const [filePath, contents] of files) {
+    form.append('path', filePath);
+    form.append('file', new Blob([contents]), path.basename(filePath));
+  }
+  const response = await fetch(`${B}/api/admin/extensions`, { method: 'POST', headers: { 'x-token': token }, body: form });
+  let data = {}; try { data = await response.json(); } catch {}
+  return { http: response.status, ...data };
+}
 const code = (email) => { const t = LOG.split(`Mail an ${email}`); return t[t.length - 1].match(/\b(\d{6})\b/)[1]; };
 async function account(name, adminKey) {
   await api('/api/auth/register', { body: { username: name, email: `${name.toLowerCase()}@x.de`, password: 'geheim123', adminKey, acceptPrivacy: true } });
@@ -48,6 +58,24 @@ await start();
 const admin = await account('ProfImpossible', 'test');
 const T = admin.adminToken;
 const A = {}; for (const n of ['Rita', 'Rolf', 'Hans', 'Zoe', 'Alex']) A[n] = await account(n);
+
+let r;
+console.log('Web-Erweiterungen');
+r = await api('/api/admin/extensions', { token: A.Rita.token });
+ok(r.http === 403, 'Nur Server-Admins können Erweiterungen verwalten');
+const plugin = await uploadExtension(T, [
+  ['probe/manifest.json', JSON.stringify({ id: 'probe-plugin', name: 'Probe', version: '1', entry: 'main.js', style: 'style.css' })],
+  ['probe/main.js', "window.ManhuntPlugins.register('probe-plugin', { activate(api) { return () => {}; } });"],
+  ['probe/style.css', '.probe { color: red; }'],
+]);
+ok(plugin.http === 201 && plugin.extension.id === 'probe-plugin', 'Admin kann eine Plugin-Erweiterung aus einem Ordner installieren');
+const publicPlugins = await api('/api/extensions');
+ok(publicPlugins.extensions.some((extension) => extension.id === 'probe-plugin' && extension.style === 'style.css'),
+  'Installierte Erweiterung wird für laufende Webspiele ausgeliefert');
+let pluginFile = await fetch(`${B}/extensions/probe-plugin/main.js`);
+ok(pluginFile.status === 200 && (await pluginFile.text()).includes('ManhuntPlugins.register'), 'Plugin-JavaScript ist aus dem Spielclient erreichbar');
+const invalidPlugin = await uploadExtension(T, [['bad/manifest.json', '{"id":"../bad"}'], ['bad/main.js', 'alert(1)']]);
+ok(invalidPlugin.http === 400, 'Ungültige Plugin-IDs werden beim Upload abgelehnt');
 
 console.log('Headquarter-Hunter ohne Standortfreigabe');
 const ghq = await api('/api/admin/games', { token: T, body: { name: 'Headquarter-Test', settings: { questsEnabled: false, pickupsEnabled: false } } });
@@ -65,6 +93,12 @@ r = await api(`/api/g/${ghq.code}/locations`, { token: hqHunter.token, body: { p
 ok(r.http === 409, 'Server nimmt auch keinen nachgereichten Wegverlauf des Headquarter-Hunters an');
 ok(!(await api(`/api/g/${ghq.code}/state`, { token: hqRunner.token })).players.find((player) => player.id === hqHunter.id).loc,
   'Headquarter-Hunter wird ohne Standort auf der Karte dargestellt');
+await stop(); await start();
+ok((await api('/api/extensions')).extensions.some((extension) => extension.id === 'probe-plugin'),
+  'Installierte Erweiterungen bleiben nach einem Serverneustart verfügbar');
+r = await api('/api/admin/extensions/probe-plugin', { method: 'DELETE', token: T });
+ok(r.http === 200 && !(await api('/api/extensions')).extensions.some((extension) => extension.id === 'probe-plugin'),
+  'Admin kann Erweiterungen entfernen und sie werden nicht länger ausgeliefert');
 
 console.log('SQLite + Neustart');
 let g = await api('/api/admin/games', { token: T, body: { name: 'Feat', settings: {
@@ -305,7 +339,7 @@ ok(fs.existsSync(path.join(DATA, 'manhunt.sqlite')), 'Datenbank-Datei manhunt.sq
 
 console.log('Offline-Positionen nachreichen');
 const now = st.now;
-let r = await api(`/api/g/${C}/locations`, { token: R.token, body: { points: [
+r = await api(`/api/g/${C}/locations`, { token: R.token, body: { points: [
   { lat: 52.5001, lng: 13.4, acc: 5, ts: now + 1000 }, { lat: 52.5002, lng: 13.4, acc: 5, ts: now + 2000 }, { lat: 52.5003, lng: 13.4, acc: 5, ts: now - 60 * 60000 },
 ] } });
 ok(r.accepted === 2, `2 von 3 Punkten angenommen (zu alter verworfen): ${r.accepted}`);

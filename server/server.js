@@ -36,6 +36,7 @@ function isEmojiReaction(value) {
 const DB_FILE = path.join(DATA_DIR, 'db.json'); // altes Format, wird beim Start übernommen
 const SQLITE_FILE = path.join(DATA_DIR, 'manhunt.sqlite');
 const VOICE_DIR = path.join(DATA_DIR, 'voice');
+const EXTENSIONS_DIR = path.join(DATA_DIR, 'extensions');
 const MAX_VOICE_BYTES = 1024 * 1024;
 /** Standortdaten beendeter Spiele werden nach so vielen Tagen gelöscht (0 = nie). */
 const RETENTION_DAYS = Number(process.env.RETENTION_DAYS ?? 30);
@@ -72,6 +73,7 @@ fs.mkdirSync(GALLERY_DIR, { recursive: true });
 fs.mkdirSync(VOICE_DIR, { recursive: true });
 fs.mkdirSync(AVATAR_DIR, { recursive: true });
 fs.mkdirSync(SHOWCASE_DIR, { recursive: true });
+fs.mkdirSync(EXTENSIONS_DIR, { recursive: true });
 
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 if (!ADMIN_PASSWORD) {
@@ -485,6 +487,43 @@ async function readJSON(req) {
   const buf = await readBody(req, 64 * 1024);
   if (!buf.length) return {};
   try { return JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(400, 'Ungültiges JSON'); }
+}
+async function readMultipart(req, limit) {
+  const contentType = String(req.headers['content-type'] || '');
+  const boundary = contentType.match(/multipart\/form-data\s*;[^]*?\bboundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!boundary) throw new HttpError(400, 'Multipart-Upload erwartet');
+  const delimiter = Buffer.from(`--${boundary[1] || boundary[2]}`);
+  const body = await readBody(req, limit);
+  const fields = new Map(), files = [];
+  let pos = body.indexOf(delimiter);
+  while (pos >= 0) {
+    pos += delimiter.length;
+    if (body.subarray(pos, pos + 2).toString() === '--') break;
+    if (body.subarray(pos, pos + 2).toString() !== '\r\n') throw new HttpError(400, 'Ungültiger Multipart-Upload');
+    pos += 2;
+    const headerEnd = body.indexOf(Buffer.from('\r\n\r\n'), pos);
+    if (headerEnd < 0) throw new HttpError(400, 'Ungültiger Multipart-Upload');
+    const headers = body.subarray(pos, headerEnd).toString('utf8');
+    const disposition = headers.match(/content-disposition:\s*form-data;([^\r\n]+)/i)?.[1] || '';
+    const name = disposition.match(/(?:^|;)\s*name="([^"]+)"/i)?.[1];
+    if (!name) throw new HttpError(400, 'Ungültiges Upload-Feld');
+    const start = headerEnd + 4;
+    const next = body.indexOf(Buffer.concat([Buffer.from('\r\n'), delimiter]), start);
+    if (next < 0) throw new HttpError(400, 'Ungültiger Multipart-Upload');
+    const data = body.subarray(start, next);
+    if (disposition.match(/(?:^|;)\s*filename="([^"]*)"/i)) {
+      if (name !== 'file') throw new HttpError(400, 'Ungültiger Datei-Upload');
+      files.push(data);
+    } else {
+      const values = fields.get(name) || [];
+      values.push(data.toString('utf8'));
+      fields.set(name, values);
+    }
+    pos = next + 2;
+  }
+  const paths = fields.get('path') || [];
+  if (!files.length || files.length > 30 || files.length !== paths.length) throw new HttpError(400, 'Ungültige Plugin-Dateien');
+  return files.map((data, index) => ({ path: paths[index], data }));
 }
 /** Deterministische Verwischung – bleibt zwischen zwei Abrufen stabil. */
 function fuzzPoint(seed, lat, lng, meters) {
@@ -2109,6 +2148,9 @@ async function handleApi(req, res, url) {
       quotaMb: USER_QUOTA_MB,
     });
   }
+  if (m === 'GET' && p === '/api/extensions') {
+    return sendJSON(res, 200, { extensions: await listExtensions() });
+  }
   if (p.startsWith('/api/auth/')) return handleAuth(req, res, p);
   if (p === '/api/seasons' || p.startsWith('/api/profile/') || p.startsWith('/api/friends') || p.startsWith('/api/push/')) return social.handle(req, res, url);
 
@@ -2341,6 +2383,122 @@ function addReport(req, g, pl, data) {
   save();
 }
 
+const EXTENSION_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+function extensionRelativePath(value) {
+  const raw = String(value || '').replace(/\\/g, '/');
+  const parts = raw.split('/');
+  if (!raw || raw.startsWith('/') || parts.some((part) => !part || part === '.' || part === '..')
+    || parts.some((part) => !/^[\p{L}\p{N}._ -]{1,100}$/u.test(part))) {
+    throw new HttpError(400, `Ungültiger Plugin-Pfad: ${raw}`);
+  }
+  return parts.join('/');
+}
+async function listExtensions() {
+  const entries = await fsp.readdir(EXTENSIONS_DIR, { withFileTypes: true });
+  const plugins = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !EXTENSION_ID.test(entry.name)) continue;
+    try {
+      const dir = path.join(EXTENSIONS_DIR, entry.name);
+      const manifest = JSON.parse(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8'));
+      if (manifest.id !== entry.name || !EXTENSION_ID.test(manifest.id)) continue;
+      const entryFile = extensionRelativePath(manifest.entry);
+      const styleFile = manifest.style ? extensionRelativePath(manifest.style) : null;
+      const script = await fsp.readFile(path.join(dir, entryFile));
+      const style = styleFile ? await fsp.readFile(path.join(dir, styleFile)) : Buffer.alloc(0);
+      const revision = manifest.revision || crypto.createHash('sha256')
+        .update(JSON.stringify(manifest)).update(script).update(style).digest('hex').slice(0, 16);
+      plugins.push({
+        id: manifest.id, name: String(manifest.name || manifest.id).slice(0, 60),
+        version: String(manifest.version || '1').slice(0, 32),
+        entry: entryFile, style: styleFile,
+        revision,
+      });
+    } catch (error) {
+      console.error(`[manhunt] Erweiterung ${entry.name} kann nicht geladen werden:`, error.message);
+    }
+  }
+  return plugins.sort((a, b) => a.name.localeCompare(b.name));
+}
+async function installExtension(req) {
+  const uploaded = await readMultipart(req, 3 * 1024 * 1024);
+  if (uploaded.some((file) => file.data.length > 1024 * 1024)) throw new HttpError(413, 'Eine Plugin-Datei darf höchstens 1 MB groß sein.');
+  const normalized = uploaded.map((file) => {
+    const rawPath = String(file.path || '').replace(/\\/g, '/');
+    if (!rawPath || rawPath.startsWith('/') || rawPath.split('/').some((part) => !part || part === '.' || part === '..')) {
+      throw new HttpError(400, `Ungültiger Plugin-Pfad: ${rawPath}`);
+    }
+    return { ...file, path: rawPath };
+  });
+  const firstParts = normalized.map((file) => file.path.split('/'));
+  if (firstParts.every((parts) => parts.length > 1 && parts[0] === firstParts[0][0])) {
+    for (const file of normalized) file.path = file.path.slice(firstParts[0][0].length + 1);
+  }
+  const files = new Map();
+  for (const file of normalized) {
+    if (!/\.(?:js|css|json|png|webp)$/i.test(file.path)) throw new HttpError(400, `Nicht unterstützter Dateityp: ${file.path}`);
+    if (files.has(file.path)) throw new HttpError(400, `Datei mehrfach ausgewählt: ${file.path}`);
+    files.set(file.path, file.data);
+  }
+
+  let manifest;
+  if (files.has('manifest.json')) {
+    try { manifest = JSON.parse(files.get('manifest.json').toString('utf8')); }
+    catch { throw new HttpError(400, 'manifest.json enthält ungültiges JSON.'); }
+  } else {
+    const scripts = [...files.keys()].filter((name) => name.endsWith('.js'));
+    if (scripts.length !== 1 || [...files.keys()].some((name) => name !== scripts[0] && name !== `${scripts[0].slice(0, -3)}.css`)) {
+      throw new HttpError(400, 'Einzeldatei-Upload benötigt genau eine JavaScript-Datei und optional eine gleichnamige CSS-Datei. Für Ordner bitte manifest.json hinzufügen.');
+    }
+    const base = path.posix.basename(scripts[0], '.js').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'plugin';
+    const id = /^[a-z0-9]/.test(base) ? base : `p-${base}`;
+    manifest = { id: id.slice(0, 40), name: path.posix.basename(scripts[0], '.js').slice(0, 60), version: '1', entry: scripts[0] };
+    if (files.has(`${scripts[0].slice(0, -3)}.css`)) manifest.style = `${scripts[0].slice(0, -3)}.css`;
+    files.set('manifest.json', Buffer.from(JSON.stringify(manifest), 'utf8'));
+  }
+  if (!manifest || typeof manifest !== 'object' || !EXTENSION_ID.test(manifest.id || '')
+    || typeof manifest.name !== 'string' || !manifest.name.trim() || manifest.name.length > 60
+    || typeof manifest.version !== 'string' || manifest.version.length > 32) {
+    throw new HttpError(400, 'manifest.json benötigt gültige Felder id, name und version.');
+  }
+  manifest.entry = extensionRelativePath(manifest.entry);
+  if (!manifest.entry.endsWith('.js') || !files.has(manifest.entry)) throw new HttpError(400, 'Die JavaScript-Einstiegsdatei aus manifest.json fehlt.');
+  if (manifest.style) {
+    manifest.style = extensionRelativePath(manifest.style);
+    if (!manifest.style.endsWith('.css') || !files.has(manifest.style)) throw new HttpError(400, 'Die CSS-Datei aus manifest.json fehlt.');
+  }
+  const revision = crypto.createHash('sha256');
+  revision.update(JSON.stringify({
+    id: manifest.id, name: manifest.name, version: manifest.version, entry: manifest.entry, style: manifest.style || null,
+  }));
+  for (const [file, data] of [...files].filter(([name]) => name !== 'manifest.json').sort(([a], [b]) => a.localeCompare(b))) {
+    revision.update(file).update('\0').update(data);
+  }
+  manifest.revision = revision.digest('hex').slice(0, 16);
+  files.set('manifest.json', Buffer.from(JSON.stringify(manifest), 'utf8'));
+
+  const staging = path.join(EXTENSIONS_DIR, `.install-${crypto.randomBytes(12).toString('hex')}`);
+  const target = path.join(EXTENSIONS_DIR, manifest.id);
+  const backup = path.join(EXTENSIONS_DIR, `.backup-${crypto.randomBytes(12).toString('hex')}`);
+  try {
+    await fsp.mkdir(staging);
+    for (const [file, data] of files) {
+      const destination = path.join(staging, file);
+      await fsp.mkdir(path.dirname(destination), { recursive: true });
+      await fsp.writeFile(destination, data, { flag: 'wx' });
+    }
+    let hadOld = false;
+    try { await fsp.rename(target, backup); hadOld = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    try { await fsp.rename(staging, target); }
+    catch (error) { if (hadOld) await fsp.rename(backup, target); throw error; }
+    if (hadOld) await fsp.rm(backup, { recursive: true, force: true });
+  } catch (error) {
+    await fsp.rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+  return (await listExtensions()).find((plugin) => plugin.id === manifest.id);
+}
+
 async function handleAdmin(req, res, url) {
   const token = req.headers['x-token'] || url.searchParams.get('t');
   const mgr = managerFor(token);
@@ -2348,6 +2506,20 @@ async function handleAdmin(req, res, url) {
   const m = req.method, p = url.pathname;
   const superOnly = () => { if (!mgr.superAdmin) throw new HttpError(403, 'Nur für Admins'); };
 
+  if (p === '/api/admin/extensions') {
+    superOnly();
+    if (m === 'GET') return sendJSON(res, 200, { extensions: await listExtensions() });
+    if (m === 'POST') return sendJSON(res, 201, { extension: await installExtension(req) });
+  }
+  const extensionDelete = p.match(/^\/api\/admin\/extensions\/([a-z0-9][a-z0-9_-]{0,39})$/);
+  if (extensionDelete && m === 'DELETE') {
+    superOnly();
+    const target = path.join(EXTENSIONS_DIR, extensionDelete[1]);
+    const stat = await fsp.lstat(target).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) throw new HttpError(404, 'Erweiterung nicht gefunden.');
+    await fsp.rm(target, { recursive: true, force: false });
+    return sendJSON(res, 200, { ok: true, id: extensionDelete[1] });
+  }
   if (p === '/api/admin/catalog' && m === 'GET') {
     return sendJSON(res, 200, {
       ...catalogForClients(), defaults: DEFAULTS, mailConfigured: smtp.enabled(),
@@ -3449,6 +3621,30 @@ if (process.env.WEBRTC_ICE_SERVERS) {
 
 async function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Methode nicht erlaubt');
+  const extensionAsset = url.pathname.match(/^\/extensions\/([a-z0-9][a-z0-9_-]{0,39})\/(.+)$/);
+  if (extensionAsset) {
+    const id = extensionAsset[1];
+    let relative;
+    try { relative = extensionRelativePath(decodeURIComponent(extensionAsset[2])); }
+    catch { throw new HttpError(404, 'Erweiterungsdatei nicht gefunden'); }
+    if (relative === 'manifest.json' || !/\.(?:js|css|json|png|webp)$/i.test(relative)) {
+      throw new HttpError(404, 'Erweiterungsdatei nicht gefunden');
+    }
+    const dir = path.join(EXTENSIONS_DIR, id);
+    const file = path.join(dir, relative);
+    const root = await fsp.realpath(dir).catch(() => null);
+    const actual = await fsp.realpath(file).catch(() => null);
+    if (!root || !actual || !actual.startsWith(root + path.sep)) throw new HttpError(404, 'Erweiterungsdatei nicht gefunden');
+    const stat = await fsp.stat(actual);
+    if (!stat.isFile() || stat.size > 1024 * 1024) throw new HttpError(404, 'Erweiterungsdatei nicht gefunden');
+    const data = await fsp.readFile(actual);
+    const extensionMime = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp' };
+    res.writeHead(200, {
+      'Content-Type': extensionMime[path.extname(actual).toLowerCase()],
+      'Content-Length': data.length, 'Cache-Control': 'no-store',
+    });
+    return res.end(req.method === 'HEAD' ? undefined : data);
+  }
   if (url.pathname === '/.well-known/assetlinks.json') {
     if (!ANDROID_CERTS.length) throw new HttpError(404, 'Nicht gefunden');
     return sendJSON(res, 200, [{

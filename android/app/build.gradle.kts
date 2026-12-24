@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.net.URI
 
 plugins {
     id("com.android.application")
@@ -19,8 +20,18 @@ android {
         // Lokal gilt der Grundwert; der automatische Tag auf GitHub nimmt "major.minor" von hier.
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 2070000
         versionName = (project.findProperty("versionName") as String?) ?: "2.7"
-        // Server-Adresse der Manhunt-Website
-        buildConfigField("String", "BASE_URL", "\"https://manhunt.nebendahl.eu\"")
+        val serverUrl = (project.findProperty("serverUrl") as String?)
+            ?.trimEnd('/')
+            ?: "https://manhunt.nebendahl.eu"
+        val serverUri = runCatching { URI(serverUrl) }.getOrElse {
+            throw GradleException("Ungültige Server-Adresse: $serverUrl", it)
+        }
+        if (serverUri.scheme != "https" || serverUri.host.isNullOrBlank() || serverUri.rawPath.orEmpty().isNotEmpty()) {
+            throw GradleException("Server-Adresse muss eine HTTPS-URL ohne Pfad sein: $serverUrl")
+        }
+        val escapedServerUrl = serverUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "BASE_URL", "\"$escapedServerUrl\"")
+        manifestPlaceholders["serverHost"] = serverUri.host
         // Hier fragt die App beim Öffnen nach einer neueren Version (Forgejo-Releases, öffentlich)
         buildConfigField("String", "UPDATE_URL", "\"https://git.nebendahl.eu/api/v1/repos/Mrcoolgamer-Inc/manhunt/releases/latest\"")
     }

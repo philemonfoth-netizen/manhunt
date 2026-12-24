@@ -9,6 +9,8 @@ Foto-Alarm, Durchsagen der Spielleitung, Spielstart/-ende, Fänge und neue Fotos
     ./build.sh
 Ergebnis: `out/manhunt.apk` (Release, mit eigenem Schlüssel signiert, direkt installierbar).
 Erster Lauf dauert einige Minuten (Android-SDK + Abhängigkeiten), danach geht es schnell (Gradle-Cache-Volume).
+Für einen anderen HTTPS-Server die URL als erstes Argument übergeben, z. B. `./build.sh https://docker.smelt-banana.ts.net`.
+Die Server-URL wird sowohl für API-Aufrufe als auch für Einladungslinks der App verwendet.
 
 **Signierschlüssel:** Beim ersten Lauf erzeugt `build.sh` den Schlüssel `keystore/manhunt.jks` und
 `keystore.properties` (beide nicht im Git). **Diese Dateien sichern!** Android installiert Updates nur,
@@ -21,9 +23,6 @@ Tests: `./gradlew testDebugUnitTest`.
 ## Installieren
 APK aufs Handy kopieren, antippen, „Unbekannte Quellen" für den Dateimanager/Browser erlauben.
 Oder per USB: `adb install -r out/manhunt.apk`.
-
-## Server-Adresse ändern
-`app/build.gradle.kts` -> `BASE_URL` (und den Host im Intent-Filter in `AndroidManifest.xml`).
 
 ## Einladungslinks direkt in der App öffnen (App-Links)
 `build.sh` gibt am Ende den SHA-256-Fingerabdruck des Schlüssels aus. Diesen in `server/.env` als

@@ -46,13 +46,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Einladungslinks https://manhunt.nebendahl.eu/g/ABCDE -->
+            <!-- Einladungslinks für den konfigurierten Server -->
             <!-- autoVerify: öffnet Links direkt in der App, wenn der Server /.well-known/assetlinks.json ausliefert -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="manhunt.nebendahl.eu" android:pathPrefix="/g/" />
+                <data android:scheme="https" android:host="${serverHost}" android:pathPrefix="/g/" />
             </intent-filter>
         </activity>
 

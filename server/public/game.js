@@ -133,6 +133,115 @@
   /* App-Zustand                                                      */
   /* ---------------------------------------------------------------- */
   let S = null, offset = 0;
+  const extensionInstances = new Map(), extensionPanels = new Map(), extensionListeners = new Map(), loadingExtensions = new Map();
+  const extensionState = () => S ? JSON.parse(JSON.stringify(S)) : null;
+  function removeExtension(id) {
+    const active = extensionInstances.get(id);
+    if (!active) return;
+    try { active.cleanup(); }
+    catch (error) { console.error(`Erweiterung ${id} konnte nicht beendet werden:`, error); MH.toast(`Erweiterung ${id}: Fehler beim Entfernen`); }
+    active.script.remove();
+    active.style?.remove();
+    extensionInstances.delete(id);
+    extensionListeners.delete(id);
+    for (const [key, panel] of extensionPanels) if (panel.extensionId === id) extensionPanels.delete(key);
+    if (S) renderLage();
+  }
+  window.ManhuntPlugins = Object.freeze({
+    register(id, plugin) {
+      if (typeof id !== 'string' || typeof plugin?.activate !== 'function') throw new Error('Ungültige Plugin-Registrierung.');
+      const descriptor = loadingExtensions.get(id);
+      if (!descriptor) throw new Error(`Plugin ${id} ist nicht zum Laden freigegeben.`);
+      if (extensionInstances.has(id)) throw new Error(`Plugin ${id} wurde doppelt registriert.`);
+      const listeners = new Set();
+      extensionListeners.set(id, listeners);
+      const pluginApi = Object.freeze({
+        getState: extensionState,
+        getMap: () => map,
+        h: MH.h,
+        toast: MH.toast,
+        request: (path, options = {}) => {
+          if (typeof path !== 'string' || !path.startsWith('/api/')) throw new Error('Plugin-Anfragen müssen einen lokalen /api/-Pfad verwenden.');
+          return api(path, { ...options, token: TOKEN });
+        },
+        onState(listener) {
+          if (typeof listener !== 'function') throw new Error('State-Listener muss eine Funktion sein.');
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        addPanel(panelId, title, render) {
+          if (!/^[a-zA-Z0-9_-]{1,40}$/.test(panelId) || typeof render !== 'function') throw new Error('Ungültiges Erweiterungs-Panel.');
+          const key = `${id}:${panelId}`;
+          if (extensionPanels.has(key)) throw new Error(`Panel ${panelId} ist bereits registriert.`);
+          extensionPanels.set(key, { extensionId: id, title: String(title || id).slice(0, 80), render });
+          renderLage();
+          return () => { extensionPanels.delete(key); renderLage(); };
+        },
+      });
+      let cleanup;
+      try { cleanup = plugin.activate(pluginApi); }
+      catch (error) {
+        extensionListeners.delete(id);
+        for (const [key, panel] of extensionPanels) if (panel.extensionId === id) extensionPanels.delete(key);
+        renderLage();
+        throw error;
+      }
+      if (typeof cleanup !== 'function') {
+        extensionListeners.delete(id);
+        for (const [key, panel] of extensionPanels) if (panel.extensionId === id) extensionPanels.delete(key);
+        renderLage();
+        throw new Error(`Plugin ${id} muss aus activate() eine Cleanup-Funktion zurückgeben.`);
+      }
+      const loading = loadingExtensions.get(id);
+      extensionInstances.set(id, { cleanup, script: loading.script, style: loading.style, revision: descriptor.revision });
+      loading.registered = true;
+      loadingExtensions.delete(id);
+      renderLage();
+    },
+  });
+  let extensionsLoading = false;
+  async function syncExtensions() {
+    if (extensionsLoading || !S) return;
+    extensionsLoading = true;
+    try {
+      const { extensions } = await api('/api/extensions');
+      const wanted = new Map(extensions.map((extension) => [extension.id, extension]));
+      for (const [id, active] of extensionInstances) {
+        if (wanted.get(id)?.revision !== active.revision) removeExtension(id);
+      }
+      for (const [id, pending] of loadingExtensions) {
+        if (wanted.get(id)?.revision !== pending.revision) {
+          pending.script.remove(); pending.style?.remove(); loadingExtensions.delete(id);
+        }
+      }
+      for (const extension of extensions) {
+        if (extensionInstances.has(extension.id) || loadingExtensions.has(extension.id)) continue;
+        const loading = { revision: extension.revision, registered: false, script: null, style: null };
+        if (extension.style) {
+          loading.style = document.createElement('link');
+          loading.style.rel = 'stylesheet';
+          loading.style.href = `/extensions/${encodeURIComponent(extension.id)}/${extension.style.split('/').map(encodeURIComponent).join('/')}?v=${encodeURIComponent(extension.revision)}`;
+          document.head.append(loading.style);
+        }
+        loadingExtensions.set(extension.id, loading);
+        loading.script = document.createElement('script');
+        loading.script.src = `/extensions/${encodeURIComponent(extension.id)}/${extension.entry.split('/').map(encodeURIComponent).join('/')}?v=${encodeURIComponent(extension.revision)}`;
+        loading.script.onload = () => {
+          if (!loading.registered) {
+            loading.script.remove(); loading.style?.remove(); loadingExtensions.delete(extension.id);
+            MH.toast(`Erweiterung „${extension.name}“ hat sich nicht registriert.`);
+          }
+        };
+        loading.script.onerror = () => {
+          loading.script.remove(); loading.style?.remove(); loadingExtensions.delete(extension.id);
+          MH.toast(`Erweiterung „${extension.name}“ konnte nicht geladen werden.`);
+        };
+        document.head.append(loading.script);
+      }
+    } catch (error) {
+      console.error('Erweiterungen konnten nicht synchronisiert werden:', error);
+    } finally { extensionsLoading = false; }
+  }
   const nowMs = () => Date.now() + offset;
   let map, didFit = false;
   const layers = { markers: new Map(), trails: new Map(), trailPoints: new Map(), circles: new Map(), chatBubbles: new Map(), drawings: [], self: null, selfAcc: null, zone: null, zoneKind: null, extras: [] };
@@ -1437,6 +1546,15 @@
         : card('', h('button', { class: 'btn light big', onclick: () => confirm('Wirklich als gefangen melden?') && setCaught(me().id, true) }, 'Ich wurde gefangen')));
     }
     if (r === 'admin') kids.push(adminCard());
+    for (const panel of extensionPanels.values()) {
+      try {
+        const content = panel.render({ state: extensionState(), h: MH.h, request: (path, options = {}) => api(path, { ...options, token: TOKEN }) });
+        kids.push(card('stack', h('h3', {}, panel.title), content));
+      } catch (error) {
+        console.error(`Erweiterungs-Panel ${panel.title} ist fehlgeschlagen:`, error);
+        kids.push(card('danger', h('h3', {}, panel.title), h('p', { class: 'err' }, 'Dieses Erweiterungs-Panel konnte nicht angezeigt werden.')));
+      }
+    }
     kids.push(messagesCard());
     $('#tab-lage').replaceChildren(...kids.filter(Boolean));
     updateClocks(); updateDistance(); updateGps();
@@ -2408,6 +2526,10 @@
       offset = st.now - Date.now();
       const prev = S; S = st;
       onState(prev);
+      for (const listeners of extensionListeners.values()) for (const listener of listeners) {
+        try { listener(extensionState(), prev ? JSON.parse(JSON.stringify(prev)) : null); }
+        catch (error) { console.error('Erweiterungs-State-Listener ist fehlgeschlagen:', error); }
+      }
       reportChatReceipts();
     } catch (e) {
       if (e.status === 401 || e.status === 404) authLost();
@@ -2471,6 +2593,8 @@
     $('#lightbox').addEventListener('click', (e) => { if (e.target === $('#lightbox')) $('#lightbox').close(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); if (tracking && !wakeLock) requestWake(); } });
     refresh();
+    syncExtensions();
+    setInterval(syncExtensions, 15000);
     try {
       const es = new EventSource(`/api/g/${CODE}/events?t=${encodeURIComponent(TOKEN)}`);
       es.addEventListener('update', () => refresh());
