@@ -880,9 +880,8 @@ body:has(#app:not([hidden])) .mapbtns {
   left: .8rem;
   z-index: 1000;
   width: 42px;
-  max-height: calc(100dvh - 9rem);
-  overflow-x: visible;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
   padding-bottom: .15rem;
   transform: none;
   justify-items: start;
@@ -948,6 +947,10 @@ body:has(#app:not([hidden])) .maptools > .maptools-content {
   box-shadow: 0 8px 28px #0009, 0 0 18px #1ac9d31a;
   color: #e4f4f3;
   backdrop-filter: blur(16px);
+}
+body:has(#app:not([hidden])) .mapbtns .maptools:not([open]) > .maptools-content,
+body:has(#app:not([hidden])) .mapbtns .maptools-content[hidden] {
+  display: none;
 }
 body:has(#app:not([hidden])) .dock {
   position: absolute;
