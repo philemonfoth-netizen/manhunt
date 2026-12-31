@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Manhunt – Meine Runden</title>
-  <meta name="theme-color" content="#14201a">
+  <meta name="theme-color" content="#080f13">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/favicon-32.png" sizes="32x32">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
@@ -46,6 +46,7 @@
         <button role="tab" data-tab="reports" aria-selected="false" data-super>Meldungen</button>
         <button role="tab" data-tab="gallery" aria-selected="false" data-super>Galerie</button>
         <button role="tab" data-tab="extensions" aria-selected="false" data-super>Erweiterungen</button>
+        <button role="tab" data-tab="settings" aria-selected="false" data-super>Allgemein</button>
       </div>
 
       <div id="tab-games">
@@ -70,8 +71,10 @@
       <div id="tab-reports" hidden></div>
       <div id="tab-gallery" hidden></div>
       <div id="tab-extensions" hidden></div>
+      <div id="tab-settings" hidden></div>
     </section>
   </main>
+  <dialog id="approvalDialog" aria-labelledby="approvalTitle"></dialog>
   <dialog id="lightbox">
     <img id="lbImg" alt="">
     <div class="row between"><span id="lbCap"></span><button class="btn small" id="lbClose">Schließen</button></div>

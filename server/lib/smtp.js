@@ -10,7 +10,8 @@ const net = require('node:net');
 const tls = require('node:tls');
 const crypto = require('node:crypto');
 
-const cfg = () => ({
+const envConfig = () => ({
+  enabled: true,
   host: process.env.SMTP_HOST || '',
   port: Number(process.env.SMTP_PORT) || (process.env.SMTP_SECURE === 'true' ? 465 : 587),
   secure: process.env.SMTP_SECURE === 'true' || Number(process.env.SMTP_PORT) === 465,
@@ -19,7 +20,25 @@ const cfg = () => ({
   from: process.env.SMTP_FROM || process.env.SMTP_USER || 'manhunt@localhost',
 });
 
-const enabled = () => !!cfg().host;
+let override = null;
+const cfg = () => override || envConfig();
+const enabled = () => cfg().enabled !== false && !!cfg().host;
+
+function setConfig(config) {
+  override = {
+    enabled: config.enabled !== false,
+    host: String(config.host || ''),
+    port: Number(config.port) || 587,
+    secure: config.secure === true,
+    user: String(config.user || ''),
+    pass: String(config.pass || ''),
+    from: String(config.from || 'manhunt@localhost'),
+  };
+}
+
+function getConfig() { return { ...cfg() }; }
+function hasOverride() { return override !== null; }
+function adminDisabled() { return override !== null && override.enabled === false; }
 
 function encodeHeader(s) {
   return /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
@@ -55,6 +74,7 @@ function buildMessage({ from, to, subject, text, html, headers = {} }) {
 /** Sendet eine Mail. Wirft einen Fehler, wenn der Server ablehnt. */
 function sendMail({ to, subject, text, html, headers }) {
   const c = cfg();
+  if (c.enabled === false) return Promise.reject(new Error('SMTP-Mailversand ist deaktiviert'));
   if (!c.host) {
     console.log(`[manhunt] (kein SMTP konfiguriert) Mail an ${to}: ${subject}\n${text}`);
     return Promise.resolve({ logged: true });
@@ -115,4 +135,4 @@ function sendMail({ to, subject, text, html, headers }) {
   });
 }
 
-module.exports = { sendMail, enabled, buildMessage };
+module.exports = { sendMail, enabled, buildMessage, setConfig, getConfig, hasOverride, adminDisabled };

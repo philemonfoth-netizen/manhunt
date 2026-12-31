@@ -14,8 +14,10 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 
 ## Accounts, Bestenliste, Galerie
 
-* Mitspielen geht nur mit **Account** (Benutzername, E-Mail, Passwort). Nach der Registrierung kommt ein 6-stelliger **Bestätigungscode per E-Mail**; erst danach kann man sich anmelden. „Passwort vergessen“ funktioniert genauso über einen Code.
-* Ohne eingerichteten SMTP-Server (`SMTP_HOST`) stehen die Codes im Server-Log, und die Spielleitung kann Accounts in `/admin` → „Accounts“ von Hand bestätigen.
+* Reguläre Accounts werden mit Benutzername, E-Mail und Passwort registriert. Bei aktivem Mailversand kommt ein 6-stelliger **Bestätigungscode per E-Mail**; erst danach kann man sich anmelden. „Passwort vergessen“ funktioniert genauso über einen Code.
+* Ist SMTP ausdrücklich in `/admin` → „Allgemein“ deaktiviert, wartet eine manuelle Registrierung auf die Freigabe der Spielleitung. Der Admin erhält ein Popup mit „Konto bestätigen“; die Registrierungsseite wartet und meldet die Freigabe automatisch. Ohne SMTP-Adminabschaltung, aber auch ohne Mailserver, bleiben Codes wie bisher im Server-Log.
+* Im Admin-Dashboard → „Allgemein“ lassen sich außerdem QR-Einladungen erstellen. Der Scan öffnet eine Kurzregistrierung mit Benutzername und Passwort (ohne E-Mail), die Einladung ist wiederverwendbar und bleibt bis zum Widerruf aktiv.
+* Server-Admins können unter `/admin` → „Allgemein“ den Mailversand abschalten und SMTP ohne Neustart konfigurieren. Die Einstellung wird in `DATA_DIR/smtp-config.json` mit Dateirechten `0600` gespeichert; API-Antworten enthalten nie das Passwort. Solange dort noch keine Konfiguration gespeichert ist, gelten die SMTP-Umgebungsvariablen.
 * **Admin-Accounts** sind `ProfImpossible` und `Mrcoolgamer11` (änderbar über `ADMIN_USERNAMES`). Damit niemand diese Namen wegschnappt, lassen sie sich nur mit dem Server-Passwort (`ADMIN_PASSWORD`) als „Admin-Schlüssel“ registrieren. Danach melden sich die beiden in `/admin` mit Benutzername und Passwort an.
 * **Bestenliste** (`/leaderboard`): Punkte für Fänge, Siege, Überlebenszeit, Quests, eingesammelte Fähigkeiten, Fotos und Galerie-Fotos.
 * **Galerie** (`/gallery`): Die Spielleitung wählt in `/admin` → Spiel → „Fotos“ mit ⭐ die besten Fotos aus; sie bleiben mit dem Namen des Fotografen erhalten, auch wenn das Spiel gelöscht wird.
@@ -63,7 +65,7 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 * **Datenauskunft** (Art. 15/20): Profil → „Konto & Datenschutz“ bzw. App → Einstellungen → Datenschutz lädt ein ZIP mit `daten.json` (Konto, Einwilligungen, Statistik, Freunde, Runden mit eigenen Standorten, Chat, Fotos, Vorlagen, Meldungen) und allen eigenen Fotos.
 * **Löschen** (Art. 17): Beim Löschen eines Kontos werden jetzt auch die Standorte, Fotos, Chat- und Sprachnachrichten der Person in allen Runden gelöscht und ihr Name in Ergebnissen durch „Gelöschter Spieler“ ersetzt; Galerie-Fotos der Person werden entfernt. Admins löschen Konten genauso gründlich. Im Web kann man jetzt auch Passwort ändern und das Konto löschen.
 * **Aufbewahrung:** Nach `RETENTION_DAYS` (30) werden neben den Standorten jetzt auch Chat, Sprachnachrichten und private Spielmeldungen beendeter Runden gelöscht. Unbestätigte Konten nach `UNVERIFIED_DAYS` (7) Tagen, erledigte Meldungen nach 90, alle nach 180 Tagen.
-* **Kartenstile:** In der App unter Einstellungen → Darstellung oder im Kartenmenü einer Runde können Standard (OpenStreetMap), Topografisch (OpenTopoMap) und Satellit (Esri World Imagery) gewählt werden. Die Auswahl wird lokal auf dem Gerät gespeichert; beim Wechsel werden Kartenkacheln direkt vom gewählten Anbieter geladen.
+* **Kartenstile:** In der App unter Einstellungen → Darstellung oder im Kartenmenü einer Runde können Taktisch dunkel (OpenStreetMap-Kacheln von tile.openstreetmap.de, lokal gefiltert; ohne API-Key), Standard (OpenStreetMap), Topografisch (OpenTopoMap) und Satellit (Esri World Imagery) gewählt werden. Neue Geräte starten mit der dunklen Kartenansicht; die Auswahl wird lokal auf dem Gerät gespeichert und kann jederzeit geändert werden.
 
 ## Neu in 2.6.1: Mit-Spielleitung, Melden, Sperren, Vorlagen, offene Runden
 
@@ -72,6 +74,7 @@ Keine App nötig. Alle öffnen einfach den Link (`https://manhunt.nebendahl.eu/g
 * **Sperren:** Die Spielleitung kann Spieler entfernen und sperren – sie können der Runde mit diesem Account nicht wieder beitreten. Sperren lassen sich unter „Team“ aufheben.
 * **Fotos laufen ab:** Fotos und Sprachnachrichten beendeter Runden werden nach `PHOTO_RETENTION_DAYS` (Standard 30) Tagen automatisch gelöscht. Galerie und Vitrine sind Kopien und bleiben.
 * **Vorlagen:** Einstellungen als eigenes Regelwerk speichern (bis zu 20) und beim Anlegen neuer Runden laden – in App und Web.
+* **Admin-Runden-Presets:** Server-Admins können im Web-Dashboard globale Rundeneinstellungen als Admin-Vorlagen speichern, beim Anlegen weiterer Runden laden und wieder löschen. Sie sind von persönlichen Account-Vorlagen getrennt und können nur von Server-Admins verwaltet werden.
 * **Offene Runden:** Mit „🌍 Unter Offene Runden anzeigen“ wird eine Runde öffentlich auffindbar. Startseite und App zeigen offene Runden, mit Standort nach Entfernung sortiert (bis 50 km). Der Ort der Runde wird auf ~1 km gerundet; mit Spielzone zählt deren Mittelpunkt.
 
 ## Neu in 2.6: Runden für alle

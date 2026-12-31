@@ -200,6 +200,17 @@ await api(`/api/g/${C}/chat/receipts`, { method: 'POST', token: R.token, body: {
 privateState = await api(`/api/g/${C}/state`, { token: T });
 ok(privateState.privateMessages.find((message) => message.id === reply.id).receipt?.read === 1,
   'Spielleitung sieht den Lesestatus einer privaten Antwort');
+const privateVoiceUpload = await api(`/api/g/${C}/private-chat/voice?dur=2&playerId=${encodeURIComponent(R.id)}`, {
+  token: T, body: Buffer.alloc(4000, 9), headers: { 'content-type': 'audio/mp4' },
+});
+ok(privateVoiceUpload.http === 201, 'Spielleitung kann eine Sprachnachricht privat an einen Spieler senden');
+privateState = await api(`/api/g/${C}/state`, { token: R.token });
+const privateVoiceMessage = privateState.privateMessages.find((message) => message.voice?.id === privateVoiceUpload.id);
+ok(privateVoiceMessage?.senderRole === 'admin' && privateVoiceMessage.voice.dur === 2, 'Spieler erhält private Sprachnachricht mit Absender und Dauer');
+let privateVoiceResponse = await api(`/api/g/${C}/chat/voice/${privateVoiceUpload.id}`, { token: R2.token, raw: true });
+ok(privateVoiceResponse.status === 404, 'Andere Spieler können private Sprachnachrichten nicht abrufen');
+privateVoiceResponse = await api(`/api/g/${C}/chat/voice/${privateVoiceUpload.id}`, { token: R.token, raw: true });
+ok(privateVoiceResponse.status === 200, 'Adressierter Spieler kann private Sprachnachricht abspielen');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Runner-Ansage', channel: 'runner' } })).http === 201, 'Spielleitung kann in den Runner-Chat schreiben');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Hunter-Ansage', channel: 'hunter' } })).http === 201, 'Spielleitung kann in den Hunter-Chat schreiben');
 ok((await api(`/api/g/${C}/chat`, { token: T, body: { text: 'Ansage an alle', channel: 'all' } })).http === 201, 'Spielleitung kann in den Chat für alle schreiben');
@@ -220,6 +231,13 @@ ok((await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => m
   && !(await api(`/api/g/${C}/state`, { token: H.token })).chat.some((message) => message.text === 'Runner-Ansage'), 'Admin-Teamnachrichten erreichen nur den ausgewählten Teamchat');
 ok((await api(`/api/g/${C}/state`, { token: R.token })).chat.some((message) => message.text === 'Ansage an alle')
   && (await api(`/api/g/${C}/state`, { token: R2.token })).chat.some((message) => message.text === 'Ansage an alle'), 'Admin-Nachricht an alle erreicht Spieler auch bei deaktiviertem Alle-Chat');
+const adminVoiceUpload = await api(`/api/g/${C}/chat/voice?dur=2&channel=all`, {
+  token: T, body: Buffer.alloc(4000, 8), headers: { 'content-type': 'audio/mp4' },
+});
+ok(adminVoiceUpload.http === 201, 'Spielleitung kann Sprachnachrichten in Team- und Alle-Chats senden');
+privateState = await api(`/api/g/${C}/state`, { token: R.token });
+ok(privateState.chat.some((message) => message.voice?.id === adminVoiceUpload.id && message.senderRole === 'admin'),
+  'Runner erhält Sprachnachricht der Spielleitung im Alle-Chat');
 
 console.log('Spielmodi: Gefängnis und Mission');
 const jail = await api('/api/admin/games', { token: T, body: { name: 'Gefängnis-Test', settings: {

@@ -213,6 +213,84 @@ ok(r.ok, 'Konto gelöscht');
 st = await api(`/api/g/${C}/state`, { token: P.token });
 ok(st.game.owner === null && st.game.status === 'ended', 'Beendete Runde bleibt für Mitspieler erhalten (ohne Besitzer)');
 
+console.log('Globale Admin-Runden-Presets');
+r = await api('/api/admin/presets', { token: A.Paul.token });
+ok(r.http === 403, 'Admin-Vorlagen sind normalen Accounts nicht zugänglich');
+r = await api('/api/admin/presets', { token: T, body: { name: 'Stadt-Runde', settings: { photoIntervalMin: 11, questsEnabled: false } } });
+const presetId = r.presets?.[0]?.id;
+ok(r.http === 201 && presetId, 'Admin-Vorlage gespeichert');
+r = await api(`/api/admin/presets/${presetId}`, { token: T });
+ok(r.settings.photoIntervalMin === 11 && r.settings.questsEnabled === false, 'Admin-Vorlage mit vollständigen Einstellungen abrufbar');
+r = await api('/api/admin/presets', { token: T, body: { name: 'stadt-runde', settings: { photoIntervalMin: 13 } } });
+ok(r.presets.length === 1 && r.presets[0].id === presetId, 'Gleicher Admin-Vorlagenname aktualisiert statt zu duplizieren');
+await stop(); await start({ USER_QUOTA_MB: '1', MAX_OPEN_GAMES: '2' });
+r = await api('/api/admin/presets', { token: T });
+ok(r.presets.some((preset) => preset.id === presetId), 'Admin-Vorlagen bleiben nach einem Serverneustart gespeichert');
+r = await api(`/api/admin/presets/${presetId}`, { method: 'DELETE', token: T });
+ok(r.ok, 'Admin-Vorlage gelöscht');
+
+console.log('Allgemeine SMTP-Einstellungen');
+r = await api('/api/admin/settings', { token: A.Paul.token });
+ok(r.http === 403, 'SMTP-Einstellungen sind normalen Accounts nicht zugänglich');
+r = await api('/api/admin/settings', { token: T, body: { smtp: {
+  enabled: true, host: 'smtp.example.net', port: 587, secure: false, user: 'mailer',
+  password: 'do-not-return-this-secret', from: 'manhunt@example.net',
+} } });
+ok(r.ok, 'SMTP-Einstellungen gespeichert');
+r = await api('/api/admin/settings', { token: T });
+ok(r.smtp.enabled && r.smtp.passwordConfigured && !JSON.stringify(r).includes('do-not-return-this-secret'), 'SMTP-Status abrufbar, gespeichertes Passwort bleibt verborgen');
+ok((fs.statSync(path.join(DATA, 'smtp-config.json')).mode & 0o777) === 0o600, 'SMTP-Konfigurationsdatei ist nur für den Serverbenutzer lesbar');
+await stop(); await start({ USER_QUOTA_MB: '1', MAX_OPEN_GAMES: '2' });
+r = await api('/api/admin/settings', { token: T });
+ok(r.smtp.enabled && r.smtp.passwordConfigured, 'SMTP-Einstellungen überstehen einen Serverneustart');
+r = await api('/api/admin/settings', { token: T, body: { smtp: {
+  enabled: false, host: 'smtp.example.net', port: 587, secure: false, user: 'mailer',
+  password: '', from: 'manhunt@example.net',
+} } });
+ok(r.ok && !(await api('/api/admin/settings', { token: T })).smtp.enabled, 'SMTP kann ohne Serverneustart deaktiviert werden');
+
+console.log('QR-Einladungen und Kurzregistrierung');
+r = await api('/api/admin/signup-invites', { token: A.Paul.token });
+ok(r.http === 403, 'QR-Einladungen sind normalen Accounts nicht zugänglich');
+r = await api('/api/admin/signup-invites', { token: T, body: { label: 'Vereinsabend', origin: B } });
+const inviteId = r.invite?.id;
+ok(r.http === 201 && inviteId, 'Admin erstellt wiederverwendbare QR-Einladung');
+await stop(); await start({ USER_QUOTA_MB: '1', MAX_OPEN_GAMES: '2' });
+r = await api('/api/admin/signup-invites', { token: T });
+const savedInvite = r.invites.find((invite) => invite.id === inviteId);
+const inviteCode = savedInvite && new URL(savedInvite.url).searchParams.get('signup');
+ok(savedInvite && inviteCode, 'QR-Einladungen bleiben nach einem Serverneustart gespeichert');
+r = await api(`/api/admin/signup-invites/${inviteId}/qr`, { token: T });
+ok(r.svg?.startsWith('<svg') && r.svg.includes('viewBox'), 'QR-Code wird lokal als SVG erzeugt');
+r = await api('/api/auth/quick-register', { body: { invite: inviteCode, username: 'QrGast', password: 'geheim123', acceptPrivacy: true } });
+ok(r.http === 201 && r.account.username === 'QrGast' && r.account.verified && r.account.email === null, 'QR-Kurzregistrierung erstellt und bestätigt Konto ohne E-Mail-Adresse');
+r = await api('/api/auth/quick-register', { body: { invite: inviteCode, username: 'QrGast2', password: 'geheim123', acceptPrivacy: true } });
+ok(r.http === 201, 'QR-Einladung kann für weitere Registrierungen verwendet werden');
+r = await api(`/api/admin/signup-invites/${inviteId}`, { method: 'DELETE', token: T });
+ok(r.ok, 'QR-Einladung widerrufen');
+r = await api('/api/auth/quick-register', { body: { invite: inviteCode, username: 'QrGast3', password: 'geheim123', acceptPrivacy: true } });
+ok(r.http === 410, 'Widerrufener QR-Code kann keine Konten mehr erstellen');
+
+console.log('Registrierung mit Admin-Freigabe bei deaktiviertem SMTP');
+r = await api('/api/auth/register', { body: {
+  username: 'WartetGast', email: 'wartetgast@example.net', password: 'geheim123', acceptPrivacy: true,
+} });
+ok(r.http === 201 && r.needsAdminApproval && r.approvalToken, 'Manuelle Registrierung wechselt ohne SMTP in die Freigabewarteschlange');
+const approvalToken = r.approvalToken;
+r = await api('/api/auth/approval', { method: 'POST', body: { token: approvalToken } });
+ok(r.approved === false, 'Registrierungsseite kann den ausstehenden Freigabestatus sicher abfragen');
+r = await api('/api/admin/pending-accounts', { token: A.Paul.token });
+ok(r.http === 403, 'Ausstehende Konten sind nur für Admins sichtbar');
+r = await api('/api/admin/pending-accounts', { token: T });
+const pendingAccount = r.accounts?.find((item) => item.username === 'WartetGast');
+ok(pendingAccount, 'Admin erhält ausstehende Konten für das Freigabe-Popup');
+r = await api(`/api/admin/accounts/${pendingAccount.id}/verify`, { token: T, body: {} });
+ok(r.verified, 'Admin kann wartendes Konto bestätigen');
+r = await api('/api/auth/approval', { method: 'POST', body: { token: approvalToken } });
+ok(r.approved === true, 'Warteseite erkennt die bestätigte Freigabe');
+r = await api('/api/auth/login', { body: { login: 'WartetGast', password: 'geheim123' } });
+ok(r.token && r.account.verified, 'Bestätigter Account kann sich anmelden');
+
 console.log(fails ? `\n${fails} FEHLER` : '\nAlles OK');
 await stop();
 process.exit(fails ? 1 : 0);

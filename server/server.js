@@ -16,6 +16,7 @@ const { haversine, offset, randomPointAround, fetchPois } = require('./lib/geo')
 const { detectVpn, checkSpoof } = require('./lib/anticheat');
 const smtp = require('./lib/smtp');
 const { createMailer } = require('./lib/mail');
+const { qrSvg } = require('./lib/qr');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -35,6 +36,7 @@ function isEmojiReaction(value) {
 }
 const DB_FILE = path.join(DATA_DIR, 'db.json'); // altes Format, wird beim Start übernommen
 const SQLITE_FILE = path.join(DATA_DIR, 'manhunt.sqlite');
+const SMTP_CONFIG_FILE = path.join(DATA_DIR, 'smtp-config.json');
 const VOICE_DIR = path.join(DATA_DIR, 'voice');
 const EXTENSIONS_DIR = path.join(DATA_DIR, 'extensions');
 const MAX_VOICE_BYTES = 1024 * 1024;
@@ -315,7 +317,10 @@ const store = new Store(SQLITE_FILE);
 if (store.migrateJson(DB_FILE)) console.log('[manhunt] Alte db.json nach SQLite übernommen (db.json.migrated).');
 let db = store.load();
 if (!db.secret) db.secret = crypto.randomBytes(32).toString('hex');
-db.accounts ||= {}; db.gallery ||= []; db.reports ||= [];
+db.accounts ||= {}; db.gallery ||= []; db.reports ||= []; db.adminTemplates ||= []; db.signupInvites ||= [];
+if (fs.existsSync(SMTP_CONFIG_FILE)) {
+  smtp.setConfig(JSON.parse(fs.readFileSync(SMTP_CONFIG_FILE, 'utf8')));
+}
 // Ältere Spielstände auf das aktuelle Format bringen
 for (const g of Object.values(db.games)) {
   g.settings = sanitizeSettings(g.settings, g.settings || DEFAULTS);
@@ -328,7 +333,9 @@ for (const g of Object.values(db.games)) {
   indexLocations(g);
   // Dateigrößen für das Speicherkontingent nachtragen (ältere Spielstände)
   for (const ph of g.photos) if (ph.size === undefined) ph.size = fileSize(path.join(PHOTO_DIR, `${g.code}_${ph.id}.jpg`));
-  for (const c of g.chat) if (c.voice && c.voice.size === undefined) c.voice.size = fileSize(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`));
+  for (const c of [...g.chat, ...(g.privateMessages || [])]) {
+    if (c.voice && c.voice.size === undefined) c.voice.size = fileSize(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`));
+  }
 }
 function fileSize(f) { try { return fs.statSync(f).size; } catch { return 0; } }
 function migratePlayer(p) {
@@ -412,10 +419,12 @@ function applyRetention() {
   if (!(RETENTION_DAYS > 0)) return;
   const cutoff = Date.now() - RETENTION_DAYS * 864e5;
   for (const g of Object.values(db.games)) {
-    if (g.status === 'ended' && g.endedAt && g.endedAt < cutoff && (g.locations.length || g.chat.length || !g.retentionDone)) {
+    if (g.status === 'ended' && g.endedAt && g.endedAt < cutoff
+      && (g.locations.length || g.chat.length || g.privateMessages.length || !g.retentionDone)) {
       // Standorte, Chat, Meldungen und private Nachrichten beendeter Runden löschen; Ergebnis und Punkte bleiben
       clearLocations(g);
-      g.chat = []; g.messages = g.messages.filter((m) => m.kind === 'system' && /^Spiel beendet/.test(m.text)); g.effects = []; g.pickups = [];
+      g.chat = []; g.privateMessages = [];
+      g.messages = g.messages.filter((m) => m.kind === 'system' && /^Spiel beendet/.test(m.text)); g.effects = []; g.pickups = [];
       for (const p of Object.values(g.players)) { p.lastLoc = null; p.inbox = []; p.flags = {}; }
       deleteVoiceFiles(g.code);
       g.retentionDone = Date.now();
@@ -432,6 +441,7 @@ setInterval(applyRetention, 3600e3).unref();
 class HttpError extends Error { constructor(status, message, data) { super(message); this.status = status; this.data = data; } }
 const rid = (n = 8) => crypto.randomBytes(n).toString('hex');
 const hmac = (s) => crypto.createHmac('sha256', db.secret + '|' + ADMIN_PASSWORD).update(s).digest('hex');
+const stableHmac = (s) => crypto.createHmac('sha256', db.secret).update(s).digest('hex');
 // Abmelde-Links in Mails dürfen nicht ungültig werden, wenn sich ADMIN_PASSWORD ändert -> nur db.secret
 const mailer = createMailer({ smtp, publicUrl: PUBLIC_URL, sign: (x) => crypto.createHmac('sha256', db.secret).update(x).digest('hex'), getDb: () => db, save: () => save() });
 const berlinTime = (ts = Date.now()) => new Date(ts).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', dateStyle: 'long', timeStyle: 'short' }) + ' Uhr';
@@ -571,6 +581,7 @@ setInterval(() => { const now = Date.now(); for (const [k, e] of limiter) if (no
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,20}$/;
 const EMAIL_RE = /^[^\s@<>()\[\],;:"]+@[^\s@<>()\[\],;:"]+\.[^\s@<>()\[\],;:"]{2,}$/;
 const isAdminAccount = (a) => !!a && ADMIN_USERNAMES.includes(a.username.toLowerCase());
+const signupInviteSignature = (id) => stableHmac(`signup-invite|${id}`).slice(0, 24);
 function emptyStats() {
   return {
     points: 0, games: 0, wins: 0, catches: 0, caught: 0, quests: 0, pickups: 0, photos: 0, abilities: 0, featured: 0, surviveMin: 0,
@@ -580,7 +591,7 @@ function emptyStats() {
 function hashPassword(pw, salt) { return crypto.scryptSync(String(pw), salt, 64).toString('hex'); }
 function findAccount(login) {
   const l = String(login || '').trim().toLowerCase();
-  return Object.values(db.accounts).find((a) => a.username.toLowerCase() === l || a.email.toLowerCase() === l) || null;
+  return Object.values(db.accounts).find((a) => a.username.toLowerCase() === l || String(a.email || '').toLowerCase() === l) || null;
 }
 function makeAccountToken(a) {
   const exp = String(Date.now() + 90 * 864e5);
@@ -614,6 +625,46 @@ function checkCode(a, code, purpose) {
 
 async function handleAuth(req, res, p) {
   const m = req.method;
+  if (p === '/api/auth/approval' && m === 'POST') {
+    rateLimit(req, 'approval-status', 120, 600e3);
+    const b = await readJSON(req);
+    const token = typeof b?.token === 'string' ? b.token : '';
+    const hash = stableHmac(`approval|${token}`);
+    const account = Object.values(db.accounts).find((a) =>
+      (a.pendingApprovalTokenHashes || []).some((savedHash) => safeEq(savedHash, hash))
+      && a.pendingApprovalTokenExpires > Date.now());
+    if (!account) throw new HttpError(404, 'Freigabe-Anfrage nicht gefunden oder abgelaufen');
+    return sendJSON(res, 200, { approved: !!account.verified });
+  }
+  if (p === '/api/auth/quick-register' && m === 'POST') {
+    rateLimit(req, 'quick-register', 10, 3600e3);
+    const b = await readJSON(req);
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Ungültige Registrierungsdaten');
+    const inviteParts = String(b.invite || '').split('.');
+    const [inviteId = '', inviteSignature = ''] = inviteParts;
+    const invite = db.signupInvites.find((item) => item.id === inviteId);
+    if (inviteParts.length !== 2 || !/^[a-f0-9]{24}$/.test(inviteId)
+      || !invite || !safeEq(inviteSignature, signupInviteSignature(inviteId))) {
+      throw new HttpError(410, 'Dieser QR-Einladungslink ist nicht mehr gültig');
+    }
+    const username = cleanText(b.username, 20), pw = String(b.password || '');
+    if (!USERNAME_RE.test(username)) throw new HttpError(400, 'Benutzername: 3–20 Zeichen, nur Buchstaben, Zahlen, _ . -');
+    if (pw.length < 8) throw new HttpError(400, 'Das Passwort muss mindestens 8 Zeichen haben');
+    if (b.acceptPrivacy !== true) throw new HttpError(400, 'Bitte bestätige die Datenschutzerklärung und das Mindestalter.');
+    if (findAccount(username)) throw new HttpError(409, 'Dieser Benutzername ist schon vergeben');
+    if (ADMIN_USERNAMES.includes(username.toLowerCase())) throw new HttpError(403, 'Dieser Name ist für die Spielleitung reserviert.');
+    const salt = rid(16);
+    const account = {
+      id: rid(6), username, email: null, salt, hash: hashPassword(pw, salt), verified: true,
+      createdAt: Date.now(), tokenVersion: 0, stats: emptyStats(), code: null,
+      consents: { privacy: { at: Date.now(), version: PRIVACY_VERSION } },
+      mailPrefs: { friends: false, invites: false, games: false, account: false }, mailPrefsAt: Date.now(),
+      registrationMethod: 'qr',
+    };
+    db.accounts[account.id] = account;
+    save();
+    return sendJSON(res, 201, loginResponse(account));
+  }
   if (p === '/api/auth/register' && m === 'POST') {
     rateLimit(req, 'register', 10, 3600e3);
     const b = await readJSON(req);
@@ -636,6 +687,15 @@ async function handleAuth(req, res, p) {
       // Benachrichtigungs-Mails nur mit ausdrücklicher Einwilligung (Häkchen ist nicht vorausgewählt)
       mailPrefs: { friends: b.mailOptIn === true, invites: b.mailOptIn === true, games: b.mailOptIn === true, account: true }, mailPrefsAt: Date.now(),
     };
+    if (smtp.adminDisabled()) {
+      const approvalToken = rid(32);
+      a.pendingApproval = true;
+      a.pendingApprovalTokenHashes = [stableHmac(`approval|${approvalToken}`)];
+      a.pendingApprovalTokenExpires = Date.now() + 7 * 864e5;
+      db.accounts[a.id] = a;
+      save();
+      return sendJSON(res, 201, { ok: true, needsAdminApproval: true, approvalToken, username: a.username });
+    }
     db.accounts[a.id] = a; save();
     await sendCode(a, 'verify');
     return sendJSON(res, 201, { ok: true, needsVerification: true, email: a.email, mailConfigured: smtp.enabled() });
@@ -663,7 +723,18 @@ async function handleAuth(req, res, p) {
     const b = await readJSON(req);
     const a = findAccount(b.login);
     if (!a || !safeEq(a.hash, hashPassword(b.password || '', a.salt))) throw new HttpError(401, 'Benutzername oder Passwort falsch');
-    if (!a.verified) throw new HttpError(403, 'Bitte bestätige zuerst deine E-Mail-Adresse.', { needsVerification: true, email: a.email });
+    if (!a.verified) {
+      if (a.pendingApproval) {
+        const approvalToken = rid(32);
+        a.pendingApprovalTokenHashes ||= [];
+        a.pendingApprovalTokenHashes.push(stableHmac(`approval|${approvalToken}`));
+        a.pendingApprovalTokenHashes = a.pendingApprovalTokenHashes.slice(-5);
+        a.pendingApprovalTokenExpires = Date.now() + 7 * 864e5;
+        save();
+        throw new HttpError(403, 'Dein Konto wartet auf die Freigabe der Spielleitung.', { needsAdminApproval: true, approvalToken, username: a.username });
+      }
+      throw new HttpError(403, 'Bitte bestätige zuerst deine E-Mail-Adresse.', { needsVerification: true, email: a.email });
+    }
     return sendJSON(res, 200, loginResponse(a));
   }
   if (p === '/api/auth/forgot' && m === 'POST') {
@@ -936,6 +1007,7 @@ function deleteVoiceFiles(code) {
 function purgeGameMedia(g) {
   deletePhotoFiles(g.code); deleteVoiceFiles(g.code);
   g.photos = []; for (const c of g.chat) if (c.voice) { c.voice = null; c.text ||= '🎙️ (gelöscht)'; }
+  for (const message of g.privateMessages || []) if (message.voice) { message.voice = null; message.text ||= '🎙️ (gelöscht)'; }
   g.quotaFullAt = null;
   db.reports = (db.reports || []).filter((r) => !(r.code === g.code && r.kind === 'photo'));
 }
@@ -1927,6 +1999,11 @@ async function deleteAccountData(a) {
       g.photos = g.photos.filter((x) => x.pid !== pl.id);
       for (const c of g.chat.filter((x) => x.pid === pl.id && x.voice)) await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`)).catch(() => {});
       g.chat = g.chat.filter((x) => x.pid !== pl.id);
+      for (const message of (g.privateMessages || []).filter((item) => item.playerId === pl.id && item.voice)) {
+        await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${message.voice.id}.${message.voice.ext}`)).catch(() => {});
+        message.voice = null;
+        message.text ||= '🎙️ (gelöscht)';
+      }
       for (const message of [...g.chat, ...(g.privateMessages || [])]) {
         if (Array.isArray(message.audience)) message.audience = message.audience.filter((id) => id !== pl.id);
         for (const key of ['deliveredTo', 'readBy']) {
@@ -2265,7 +2342,7 @@ const PLAYING_ADMIN = 'Du spielst in diesem Spiel selbst mit – Spielleitungs-V
 function gameBytes(g) {
   let n = 0;
   for (const ph of g.photos) n += ph.size || 0;
-  for (const c of g.chat) if (c.voice) n += c.voice.size || 0;
+  for (const c of [...g.chat, ...(g.privateMessages || [])]) if (c.voice) n += c.voice.size || 0;
   return n;
 }
 /** Kontingent in Bytes (Infinity für Admins) */
@@ -2283,7 +2360,10 @@ function releaseOwnedGames(a) {
     if (g.status === 'running') endGame(g, 'Die Spielleitung hat ihr Konto gelöscht.');
     if (g.status === 'lobby') { deletePhotoFiles(g.code); deleteVoiceFiles(g.code); delete db.games[g.code]; continue; }
     deletePhotoFiles(g.code); deleteVoiceFiles(g.code);
-    g.photos = []; for (const c of g.chat) if (c.voice) c.voice = null;
+    g.photos = [];
+    for (const message of [...g.chat, ...(g.privateMessages || [])]) {
+      if (message.voice) { message.voice = null; message.text ||= '🎙️ (gelöscht)'; }
+    }
     g.ownerId = null; g.ownerName = null;
     notify(g.code);
   }
@@ -2506,6 +2586,133 @@ async function handleAdmin(req, res, url) {
   const m = req.method, p = url.pathname;
   const superOnly = () => { if (!mgr.superAdmin) throw new HttpError(403, 'Nur für Admins'); };
 
+  if (p === '/api/admin/presets') {
+    superOnly();
+    if (m === 'GET') return sendJSON(res, 200, {
+      presets: db.adminTemplates.map(({ id, name, createdAt }) => ({ id, name, createdAt })),
+    });
+    if (m === 'POST') {
+      const b = await readJSON(req);
+      if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Ungültige Vorlagendaten');
+      const name = cleanText(b.name, 60);
+      if (!name || !b.settings || typeof b.settings !== 'object' || Array.isArray(b.settings)) throw new HttpError(400, 'Name und Einstellungen erforderlich');
+      const settings = sanitizeSettings(b.settings, DEFAULTS);
+      const existing = db.adminTemplates.find((preset) => preset.name.toLowerCase() === name.toLowerCase());
+      if (existing) {
+        existing.name = name;
+        existing.settings = settings;
+        existing.updatedAt = Date.now();
+      } else {
+        if (db.adminTemplates.length >= 30) throw new HttpError(409, 'Höchstens 30 Admin-Vorlagen');
+        db.adminTemplates.push({ id: rid(4), name, settings, createdAt: Date.now() });
+      }
+      save();
+      return sendJSON(res, 201, { ok: true, presets: db.adminTemplates.map(({ id, name: n, createdAt }) => ({ id, name: n, createdAt })) });
+    }
+  }
+  const presetMatch = p.match(/^\/api\/admin\/presets\/([a-f0-9]{8})$/);
+  if (presetMatch) {
+    superOnly();
+    const preset = db.adminTemplates.find((item) => item.id === presetMatch[1]);
+    if (!preset) throw new HttpError(404, 'Vorlage nicht gefunden');
+    if (m === 'GET') return sendJSON(res, 200, preset);
+    if (m === 'DELETE') {
+      db.adminTemplates = db.adminTemplates.filter((item) => item !== preset);
+      save();
+      return sendJSON(res, 200, { ok: true });
+    }
+  }
+  if (p === '/api/admin/settings') {
+    superOnly();
+    if (m === 'GET') {
+      const config = smtp.getConfig();
+      return sendJSON(res, 200, { smtp: {
+        enabled: smtp.enabled(), host: config.host, port: config.port, secure: config.secure,
+        user: config.user, from: config.from, passwordConfigured: !!config.pass,
+        source: smtp.hasOverride() ? 'admin' : 'environment',
+      } });
+    }
+    if (m === 'POST') {
+      const b = await readJSON(req);
+      if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Ungültige SMTP-Einstellungen');
+      const input = b.smtp;
+      if (!input || typeof input !== 'object' || typeof input.enabled !== 'boolean') throw new HttpError(400, 'Ungültige SMTP-Einstellungen');
+      const previous = smtp.getConfig();
+      const host = String(input.host || '').trim();
+      const port = Number(input.port);
+      const user = String(input.user || '').trim();
+      const from = String(input.from || '').trim();
+      const password = String(input.password || '');
+      if (host.length > 253 || (host && !/^[a-z\d.-]+$/i.test(host))) throw new HttpError(400, 'Ungültiger SMTP-Server');
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, 'Ungültiger SMTP-Port');
+      if (user.length > 320 || /[\r\n]/.test(user)) throw new HttpError(400, 'Ungültiger SMTP-Benutzername');
+      if (password.length > 512 || /[\r\n]/.test(password)) throw new HttpError(400, 'Ungültiges SMTP-Passwort');
+      if (input.enabled && (!host || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(from))) {
+        throw new HttpError(400, 'Für aktiven SMTP-Versand werden Server und gültige Absenderadresse benötigt');
+      }
+      const config = {
+        enabled: input.enabled, host, port, secure: input.secure === true,
+        user, pass: input.clearPassword === true ? '' : (password || previous.pass), from,
+      };
+      const tempFile = `${SMTP_CONFIG_FILE}.tmp`;
+      try {
+        await fsp.writeFile(tempFile, JSON.stringify(config), { mode: 0o600 });
+        await fsp.chmod(tempFile, 0o600);
+        await fsp.rename(tempFile, SMTP_CONFIG_FILE);
+      } catch (error) {
+        await fsp.unlink(tempFile).catch(() => {});
+        throw error;
+      }
+      smtp.setConfig(config);
+      return sendJSON(res, 200, { ok: true });
+    }
+  }
+  if (p === '/api/admin/signup-invites') {
+    superOnly();
+    if (m === 'GET') return sendJSON(res, 200, {
+      invites: db.signupInvites.map(({ id, label, createdAt, origin }) => ({
+        id, label, createdAt, url: `${origin}/?signup=${id}.${signupInviteSignature(id)}`,
+      })),
+    });
+    if (m === 'POST') {
+      if (db.signupInvites.length >= 50) throw new HttpError(409, 'Höchstens 50 aktive QR-Einladungen');
+      const b = await readJSON(req);
+      if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Ungültige QR-Einladung');
+      let origin;
+      try { origin = new URL(String(b.origin || '')); } catch { throw new HttpError(400, 'Ungültige Webadresse'); }
+      const localHttp = origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
+      if ((!localHttp && origin.protocol !== 'https:') || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
+        throw new HttpError(400, 'Die Webadresse muss eine sichere Basisadresse ohne Pfad sein');
+      }
+      const id = rid(12);
+      const inviteUrl = `${origin.origin}/?signup=${id}.${signupInviteSignature(id)}`;
+      try { qrSvg(inviteUrl); } catch { throw new HttpError(400, 'Die Webadresse ist zu lang für einen QR-Code'); }
+      const invite = {
+        id, label: cleanText(b.label, 60) || 'QR-Registrierung',
+        createdAt: Date.now(), origin: origin.origin,
+      };
+      db.signupInvites.push(invite);
+      save();
+      return sendJSON(res, 201, { invite });
+    }
+  }
+  const inviteQr = p.match(/^\/api\/admin\/signup-invites\/([a-f0-9]{24})\/qr$/);
+  if (inviteQr && m === 'GET') {
+    superOnly();
+    const invite = db.signupInvites.find((item) => item.id === inviteQr[1]);
+    if (!invite) throw new HttpError(404, 'QR-Einladung nicht gefunden');
+    const url = `${invite.origin}/?signup=${invite.id}.${signupInviteSignature(invite.id)}`;
+    return sendJSON(res, 200, { svg: qrSvg(url) });
+  }
+  const inviteDelete = p.match(/^\/api\/admin\/signup-invites\/([a-f0-9]{24})$/);
+  if (inviteDelete && m === 'DELETE') {
+    superOnly();
+    const invite = db.signupInvites.find((item) => item.id === inviteDelete[1]);
+    if (!invite) throw new HttpError(404, 'QR-Einladung nicht gefunden');
+    db.signupInvites = db.signupInvites.filter((item) => item !== invite);
+    save();
+    return sendJSON(res, 200, { ok: true });
+  }
   if (p === '/api/admin/extensions') {
     superOnly();
     if (m === 'GET') return sendJSON(res, 200, { extensions: await listExtensions() });
@@ -2523,9 +2730,18 @@ async function handleAdmin(req, res, url) {
   if (p === '/api/admin/catalog' && m === 'GET') {
     return sendJSON(res, 200, {
       ...catalogForClients(), defaults: DEFAULTS, mailConfigured: smtp.enabled(),
+      mailDisabled: smtp.adminDisabled(),
       superAdmin: mgr.superAdmin, username: mgr.name || null, maxOpenGames: MAX_OPEN_GAMES,
       storage: mgr.account ? storageInfo(mgr.account) : { used: 0, quota: null, unlimited: true },
     });
+  }
+  if (p === '/api/admin/pending-accounts' && m === 'GET') {
+    superOnly();
+    const accounts = Object.values(db.accounts)
+      .filter((account) => !account.verified && account.pendingApproval)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(({ id, username, email, createdAt }) => ({ id, username, email, createdAt }));
+    return sendJSON(res, 200, { accounts });
   }
   if (p === '/api/admin/games' && m === 'GET') {
     // Admins sehen alle Runden (mit ?mine=1 nur die eigenen), alle anderen nur ihre eigenen
@@ -2595,7 +2811,7 @@ async function handleAdmin(req, res, url) {
       await deleteAccountData(a);
       save(); return sendJSON(res, 200, { ok: true });
     }
-    if (am[2] === 'verify' && m === 'POST') { a.verified = true; a.code = null; save(); return sendJSON(res, 200, publicAccount(a)); }
+    if (am[2] === 'verify' && m === 'POST') { a.verified = true; a.pendingApproval = false; a.code = null; save(); return sendJSON(res, 200, publicAccount(a)); }
     if (am[2] === 'resetstats' && m === 'POST') { a.stats = emptyStats(); save(); return sendJSON(res, 200, publicAccount(a)); }
     // Eigenes Kontingent für einen Account (MB, leer/0 = Standard)
     if (am[2] === 'quota' && m === 'POST') {
@@ -2928,7 +3144,12 @@ async function handleGame(req, res, url, code, rest) {
       playerName: targetPlayer.name, playerRole: targetPlayer.role,
       position: targetPlayer.lastLoc ? { lat: targetPlayer.lastLoc.lat, lng: targetPlayer.lastLoc.lng } : null,
     });
-    if (g.privateMessages.length > 2000) g.privateMessages.splice(0, g.privateMessages.length - 2000);
+    if (g.privateMessages.length > 2000) {
+      const removed = g.privateMessages.splice(0, g.privateMessages.length - 2000);
+      for (const message of removed) if (message.voice) {
+        await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${message.voice.id}.${message.voice.ext}`)).catch(() => {});
+      }
+    }
     save(); notify(g.code);
     return sendJSON(res, 201, { ok: true });
   }
@@ -3370,29 +3591,94 @@ async function handleGame(req, res, url, code, rest) {
   }
   // Team-Chat (Sprachnachricht, wie ein Walkie-Talkie): Audio als Body, ?dur=Sekunden
   if (rest === 'chat/voice' && m === 'POST') {
-    if (!pl) throw new HttpError(403, 'Nur für Spieler');
+    if (!auth.admin && !pl) throw new HttpError(403, 'Nur für Spieler oder Spielleitung');
     if (!g.settings.chatEnabled || !g.settings.voiceEnabled) throw new HttpError(409, 'Sprachnachrichten sind in diesem Spiel aus');
     const type = String(req.headers['content-type'] || '').split(';')[0].trim();
     const ext = { 'audio/mp4': 'm4a', 'audio/aac': 'm4a', 'audio/m4a': 'm4a', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3' }[type];
     if (!ext) throw new HttpError(415, 'Unbekanntes Audioformat');
-    chatGate(pl);
+    let channel;
+    if (auth.admin) {
+      channel = String(url.searchParams.get('channel') || '');
+      if (!['runner', 'hunter', 'all'].includes(channel)) throw new HttpError(400, 'Bitte einen Chat für Runner, Hunter oder alle wählen');
+    } else {
+      channel = chatChannel(g, pl, url.searchParams.get('channel'));
+    }
+    if (pl) chatGate(pl);
     const buf = await readBody(req, MAX_VOICE_BYTES);
     if (buf.length < 200) throw new HttpError(400, 'Aufnahme zu kurz');
     if (!hasRoomFor(g, buf.length)) throw new HttpError(507, 'Der Speicherplatz der Spielleitung ist voll – Sprachnachrichten gehen gerade nicht, Text schon.');
     const id = rid(6);
     await fsp.writeFile(path.join(VOICE_DIR, `${g.code}_${id}.${ext}`), buf);
     const dur = Math.max(1, Math.min(60, Math.round(Number(url.searchParams.get('dur')) || 0)));
-    pushChat(g, pl, { text: '', voice: { id, ext, type, dur, size: buf.length } }, chatChannel(g, pl, url.searchParams.get('channel')));
+    const voice = { id, ext, type, dur, size: buf.length };
+    if (auth.admin) {
+      const all = channel === 'all';
+      g.chat.push({
+        id: rid(4), ts: Date.now(), pid: `admin:${auth.mgr.id}`, name: auth.mgr.name || 'Spielleitung',
+        team: all ? 'admin' : channel, channel: all ? 'all' : 'team',
+        senderRole: 'admin', text: '', voice,
+        audience: Object.values(g.players).filter((player) => all || player.role === channel).map((player) => player.id),
+        deliveredTo: [], readBy: [],
+      });
+    } else {
+      pushChat(g, pl, { text: '', voice }, channel);
+    }
+    if (g.chat.length > 300) {
+      const removed = g.chat.splice(0, g.chat.length - 300);
+      for (const message of removed) if (message.voice) {
+        await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${message.voice.id}.${message.voice.ext}`)).catch(() => {});
+      }
+    }
+    save(); notify(g.code);
+    return sendJSON(res, 201, { ok: true, id });
+  }
+  if (rest === 'private-chat/voice' && m === 'POST') {
+    if (!auth.admin && !pl) throw new HttpError(403, 'Nur für Spieler oder Spielleitung');
+    if (!g.settings.voiceEnabled) throw new HttpError(409, 'Sprachnachrichten sind in diesem Spiel aus');
+    const type = String(req.headers['content-type'] || '').split(';')[0].trim();
+    const ext = { 'audio/mp4': 'm4a', 'audio/aac': 'm4a', 'audio/m4a': 'm4a', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3' }[type];
+    if (!ext) throw new HttpError(415, 'Unbekanntes Audioformat');
+    if (pl) chatGate(pl);
+    const buf = await readBody(req, MAX_VOICE_BYTES);
+    if (buf.length < 200) throw new HttpError(400, 'Aufnahme zu kurz');
+    if (!hasRoomFor(g, buf.length)) throw new HttpError(507, 'Der Speicherplatz der Spielleitung ist voll – Sprachnachrichten gehen gerade nicht, Text schon.');
+    const playerId = auth.admin ? String(url.searchParams.get('playerId') || '') : pl.id;
+    const targetPlayer = g.players[playerId];
+    if (!targetPlayer) throw new HttpError(404, 'Spieler nicht gefunden');
+    const id = rid(6);
+    await fsp.writeFile(path.join(VOICE_DIR, `${g.code}_${id}.${ext}`), buf);
+    const voice = { id, ext, type, dur: Math.max(1, Math.min(60, Math.round(Number(url.searchParams.get('dur')) || 0))), size: buf.length };
+    g.privateMessages ||= [];
+    g.privateMessages.push({
+      id: rid(6), playerId, senderId: auth.admin ? null : playerId,
+      senderManagerId: auth.admin ? auth.mgr.id : null,
+      sender: auth.admin ? auth.mgr.name || 'Spielleitung' : pl.name,
+      senderRole: auth.admin ? 'admin' : pl.role, text: '', voice, ts: Date.now(),
+      audience: auth.admin ? [playerId] : ['admin'], deliveredTo: [], readBy: [],
+      playerName: targetPlayer.name, playerRole: targetPlayer.role,
+      position: targetPlayer.lastLoc ? { lat: targetPlayer.lastLoc.lat, lng: targetPlayer.lastLoc.lng } : null,
+    });
+    if (g.privateMessages.length > 2000) {
+      const removed = g.privateMessages.splice(0, g.privateMessages.length - 2000);
+      for (const message of removed) if (message.voice) {
+        await fsp.unlink(path.join(VOICE_DIR, `${g.code}_${message.voice.id}.${message.voice.ext}`)).catch(() => {});
+      }
+    }
     save(); notify(g.code);
     return sendJSON(res, 201, { ok: true, id });
   }
   const vm = rest.match(/^chat\/voice\/([a-f0-9]{12})$/);
   if (vm && m === 'GET') {
-    const c = g.chat.find((x) => x.voice && x.voice.id === vm[1]);
-    if (!c || !(auth.admin || (pl && (c.channel === 'all' ? g.settings.allChatEnabled : c.team === pl.role)))) throw new HttpError(404, 'Nicht gefunden');
-    const data = await fsp.readFile(path.join(VOICE_DIR, `${g.code}_${c.voice.id}.${c.voice.ext}`)).catch(() => null);
+    const publicMessage = g.chat.find((x) => x.voice && x.voice.id === vm[1]);
+    const privateMessage = (g.privateMessages || []).find((x) => x.voice && x.voice.id === vm[1]);
+    const message = publicMessage || privateMessage;
+    const canRead = publicMessage
+      ? auth.admin || (pl && (publicMessage.pid === pl.id || chatMessageAudience(g, publicMessage).includes(pl.id)))
+      : privateMessage && (auth.admin || (pl && privateMessage.playerId === pl.id));
+    if (!message || !canRead) throw new HttpError(404, 'Nicht gefunden');
+    const data = await fsp.readFile(path.join(VOICE_DIR, `${g.code}_${message.voice.id}.${message.voice.ext}`)).catch(() => null);
     if (!data) throw new HttpError(404, 'Nicht gefunden');
-    res.writeHead(200, { 'Content-Type': c.voice.type, 'Content-Length': data.length, 'Cache-Control': 'private, max-age=86400' });
+    res.writeHead(200, { 'Content-Type': message.voice.type, 'Content-Length': data.length, 'Cache-Control': 'private, max-age=86400' });
     return res.end(data);
   }
 
@@ -3598,7 +3884,7 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.tile.opentopomap.org https://server.arcgisonline.com",
+  "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://tile.openstreetmap.de https://*.tile.opentopomap.org https://server.arcgisonline.com",
   "connect-src 'self' https://routing.openstreetmap.de",
   "frame-ancestors 'none'",
   "base-uri 'self'",

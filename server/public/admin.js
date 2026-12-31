@@ -6,21 +6,20 @@
   let token = localStorage.getItem(KEY);
   let CAT = null; // Katalog: abilities, quests, defaults, superAdmin, storage
   function setDarkMode(enabled) {
-    document.documentElement.classList.toggle('theme-dark', enabled);
-    localStorage.setItem(DARK_MODE_KEY, enabled ? '1' : '0');
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = enabled ? '#0a110d' : '#14201a';
+    MH.setThemeDark(enabled);
     const button = $('#themeToggle');
     button.textContent = enabled ? '☀️' : '🌙';
     button.title = enabled ? 'Helles Design einschalten' : 'Darkmode einschalten';
     button.setAttribute('aria-label', button.title);
     button.setAttribute('aria-pressed', String(enabled));
   }
-  setDarkMode(localStorage.getItem(DARK_MODE_KEY) === '1');
+  setDarkMode(localStorage.getItem(DARK_MODE_KEY) !== '0');
   $('#themeToggle').addEventListener('click', () => {
     setDarkMode(!document.documentElement.classList.contains('theme-dark'));
   });
   const isSuper = () => !!(CAT && CAT.superAdmin);
+  let checkingApprovals = false;
+  const postponedApprovals = new Map();
   const fmtBytes = (b) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
   /** Speicherkontingent anzeigen (normale Accounts) */
   function renderQuota(st, games) {
@@ -142,11 +141,14 @@
     const tileSwitcher = (map) => {
       let tileLayer;
       const style = h('select', { 'aria-label': 'Kartenhintergrund' },
+        h('option', { value: 'dark' }, 'Taktisch dunkel'),
         h('option', { value: 'standard' }, 'Normale Karte'),
+        h('option', { value: 'topo' }, 'Topografische Karte'),
         h('option', { value: 'satellite' }, 'Satellitenkarte'));
       const setStyle = () => {
         if (tileLayer) map.removeLayer(tileLayer);
         const config = MH.mapTileConfig(style.value);
+        map.getContainer().classList.toggle('map-theme-dark', style.value === 'dark');
         tileLayer = L.tileLayer(config.url, config.options).addTo(map);
       };
       style.addEventListener('change', setStyle);
@@ -508,6 +510,7 @@
       if (b.dataset.tab === 'storage') loadStorage();
       if (b.dataset.tab === 'reports') loadReports();
       if (b.dataset.tab === 'extensions') loadExtensions();
+      if (b.dataset.tab === 'settings') loadSettings();
     });
   }
 
@@ -681,10 +684,12 @@
       const { accounts } = await api('/api/admin/accounts', { token });
       box.replaceChildren(h('div', { class: 'card' },
         h('h2', {}, `Accounts (${accounts.length})`),
-        !CAT.mailConfigured && h('p', { class: 'err small' }, 'Kein SMTP-Server eingerichtet: Bestätigungscodes stehen nur im Server-Log. Du kannst Accounts hier auch von Hand bestätigen.'),
+        CAT.mailDisabled
+          ? h('p', { class: 'err small' }, 'SMTP ist deaktiviert: Neue manuelle Registrierungen warten hier auf deine Freigabe.')
+          : !CAT.mailConfigured && h('p', { class: 'err small' }, 'Kein SMTP-Server eingerichtet: Bestätigungscodes stehen nur im Server-Log. Du kannst Accounts hier auch von Hand bestätigen.'),
         h('ul', { class: 'plist' }, accounts.map((a) => h('li', {},
           h('div', { class: 'grow' }, h('div', { class: 'name' }, a.username, a.isAdmin ? ' 👑' : ''),
-            h('div', { class: 'small muted' }, `${a.email} · ${a.stats.points} Punkte · ${a.stats.games} Spiele`
+            h('div', { class: 'small muted' }, `${a.email || 'keine E-Mail'} · ${a.stats.points} Punkte · ${a.stats.games} Spiele`
               + (a.storage && !a.storage.unlimited ? ` · Speicher ${fmtBytes(a.storage.used)} / ${fmtBytes(a.storage.quota)}${a.quotaMb ? ' (eigenes Kontingent)' : ''}` : ''))),
           !a.isAdmin && h('button', { class: 'btn small light', onclick: async () => {
             const v = prompt(`Speicherkontingent für ${a.username} in MB (leer = Standard):`, a.quotaMb || '');
@@ -721,6 +726,157 @@
     } }, '💾 Als Vorlage speichern');
     refill();
     return h('div', { class: 'row' }, sel, del, saveBtn);
+  }
+
+  function adminPresetBar(getForm, apply) {
+    const sel = h('select', {}, h('option', { value: '' }, 'Admin-Vorlage laden …'));
+    const refill = async () => {
+      try {
+        const { presets } = await api('/api/admin/presets', { token });
+        sel.replaceChildren(h('option', { value: '' }, presets.length ? 'Admin-Vorlage laden …' : 'Noch keine Admin-Vorlagen'), ...presets.map((preset) => h('option', { value: preset.id }, preset.name)));
+      } catch (error) { toast(error.message); }
+    };
+    sel.addEventListener('change', async () => {
+      if (!sel.value) return;
+      try {
+        const preset = await api(`/api/admin/presets/${sel.value}`, { token });
+        await apply(preset.settings);
+        toast(`Admin-Vorlage „${preset.name}“ geladen`);
+      } catch (error) { toast(error.message); }
+    });
+    const del = h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+      if (!sel.value || !confirm('Diese Admin-Vorlage wirklich löschen?')) return;
+      try { await api(`/api/admin/presets/${sel.value}`, { method: 'DELETE', token }); await refill(); } catch (error) { toast(error.message); }
+    } }, 'Löschen');
+    const saveBtn = h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+      const name = prompt('Name der globalen Admin-Vorlage:', '');
+      if (!name) return;
+      try {
+        await api('/api/admin/presets', { method: 'POST', token, body: { name, settings: getForm().read() } });
+        toast('Admin-Vorlage gespeichert');
+        await refill();
+      } catch (error) { toast(error.message); }
+    } }, '💾 Runde als Admin-Vorlage speichern');
+    refill();
+    return h('div', { class: 'row' }, sel, del, saveBtn);
+  }
+
+  async function loadSettings() {
+    const box = $('#tab-settings');
+    try {
+      const [{ smtp }, { invites }] = await Promise.all([
+        api('/api/admin/settings', { token }),
+        api('/api/admin/signup-invites', { token }),
+      ]);
+      const enabled = h('input', { type: 'checkbox', checked: smtp.enabled });
+      const host = h('input', { type: 'text', value: smtp.host, autocomplete: 'off', maxlength: 253 });
+      const port = h('input', { type: 'number', min: '1', max: '65535', value: smtp.port });
+      const secure = h('input', { type: 'checkbox', checked: smtp.secure });
+      const user = h('input', { type: 'text', value: smtp.user, autocomplete: 'username', maxlength: 320 });
+      const password = h('input', { type: 'password', autocomplete: 'new-password', placeholder: smtp.passwordConfigured ? 'Leer lassen, um das gespeicherte Passwort beizubehalten' : 'Optional' });
+      const clearPassword = h('input', { type: 'checkbox' });
+      const from = h('input', { type: 'email', value: smtp.from, autocomplete: 'email' });
+      const status = h('p', { class: 'small muted' }, `Aktuelle Quelle: ${smtp.source === 'admin' ? 'Admin-Einstellung' : 'Umgebungsvariablen'} · ${smtp.enabled ? 'Mailversand aktiv' : 'Mailversand deaktiviert'}${smtp.passwordConfigured ? ' · Passwort gespeichert' : ''}`);
+      const saveBtn = h('button', { class: 'btn', type: 'button' }, 'SMTP-Einstellungen speichern');
+      saveBtn.addEventListener('click', async () => {
+        saveBtn.disabled = true;
+        try {
+          await api('/api/admin/settings', { method: 'POST', token, body: { smtp: {
+            enabled: enabled.checked, host: host.value, port: Number(port.value), secure: secure.checked,
+            user: user.value, password: password.value, clearPassword: clearPassword.checked, from: from.value,
+          } } });
+          CAT = await api('/api/admin/catalog', { token });
+          toast('Einstellungen gespeichert und sofort aktiviert.');
+          await loadSettings();
+        } catch (error) { toast(error.message); saveBtn.disabled = false; }
+      });
+      const inviteLabel = h('input', { type: 'text', maxlength: '60', placeholder: 'z. B. Vereinsrunde 2027' });
+      const createInvite = h('button', { class: 'btn small', type: 'button' }, 'QR-Code erstellen');
+      createInvite.addEventListener('click', async () => {
+        createInvite.disabled = true;
+        try {
+          await api('/api/admin/signup-invites', { method: 'POST', token, body: { label: inviteLabel.value, origin: window.location.origin } });
+          toast('QR-Einladung erstellt. Sie bleibt bis zum Löschen aktiv.');
+          await loadSettings();
+        } catch (error) { toast(error.message); createInvite.disabled = false; }
+      });
+      const inviteRows = await Promise.all(invites.map(async (invite) => {
+        try {
+          const { svg } = await api(`/api/admin/signup-invites/${invite.id}/qr`, { token });
+          const qrUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+          return h('li', { class: 'qr-invite' },
+            h('img', { src: qrUrl, alt: `QR-Code ${invite.label}`, width: '160', height: '160' }),
+            h('div', { class: 'grow' },
+              h('div', { class: 'name' }, invite.label),
+              h('div', { class: 'small muted' }, `Erstellt am ${new Date(invite.createdAt).toLocaleString('de-DE')} · wiederverwendbar bis zum Löschen`),
+              h('a', { href: invite.url, target: '_blank', rel: 'noopener' }, 'Registrierungslink öffnen')),
+            h('a', { class: 'btn small light', href: qrUrl, download: `manhunt-signup-${invite.id}.svg` }, 'QR herunterladen'),
+            h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+              try { await navigator.clipboard.writeText(invite.url); toast('Registrierungslink kopiert.'); }
+              catch { prompt('Registrierungslink kopieren:', invite.url); }
+            } }, 'Link kopieren'),
+            h('button', { class: 'btn small light', type: 'button', onclick: async () => {
+              if (!confirm(`QR-Einladung „${invite.label}“ widerrufen?`)) return;
+              try { await api(`/api/admin/signup-invites/${invite.id}`, { method: 'DELETE', token }); await loadSettings(); }
+              catch (error) { toast(error.message); }
+            } }, 'Widerrufen'));
+        } catch (error) { return h('li', { class: 'err' }, `${invite.label}: ${error.message}`); }
+      }));
+      box.replaceChildren(h('div', { class: 'card stack' },
+        h('h2', {}, 'Allgemeine Einstellungen'),
+        h('h3', {}, 'Schnelle Registrierung per QR-Code'),
+        h('p', { class: 'small muted' }, 'Erstelle eine Einladung zum Ausdrucken oder Teilen. Der QR-Code öffnet eine Kurzregistrierung mit Benutzername und Passwort, ohne E-Mail-Adresse. Einladungen sind wiederverwendbar und können hier widerrufen werden.'),
+        h('div', { class: 'row' }, inviteLabel, createInvite),
+        invites.length ? h('ul', { class: 'plist' }, inviteRows) : h('p', { class: 'small muted' }, 'Noch keine aktiven QR-Einladungen.'),
+        h('h3', {}, 'E-Mail / SMTP'),
+        h('p', { class: 'small muted' }, 'Die Konfiguration wird serverseitig in einer Datei mit eingeschränkten Dateirechten gespeichert. Das Passwort wird nie an den Browser zurückgegeben. Ohne eigenen Admin-Eintrag gelten die Umgebungsvariablen.'),
+        h('label', { class: 'field-bool' }, enabled, h('span', {}, 'E-Mail-Versand aktivieren')),
+        h('div', { class: 'field-num wide' }, h('label', {}, 'SMTP-Server'), host),
+        h('div', { class: 'field-num' }, h('label', {}, 'Port'), port),
+        h('label', { class: 'field-bool' }, secure, h('span', {}, 'Direkte TLS-Verbindung (z. B. Port 465)')),
+        h('div', { class: 'field-num wide' }, h('label', {}, 'SMTP-Benutzername'), user),
+        h('div', { class: 'field-num wide' }, h('label', {}, 'SMTP-Passwort'), password),
+        h('label', { class: 'field-bool' }, clearPassword, h('span', {}, 'Gespeichertes Passwort löschen')),
+        h('div', { class: 'field-num wide' }, h('label', {}, 'Absenderadresse'), from),
+        status, saveBtn));
+    } catch (error) { box.replaceChildren(h('p', { class: 'err' }, error.message)); }
+  }
+
+  async function pollPendingApprovals() {
+    if (!isSuper() || checkingApprovals || document.hidden) return;
+    const dialog = $('#approvalDialog');
+    if (dialog.open) return;
+    checkingApprovals = true;
+    try {
+      const { accounts } = await api('/api/admin/pending-accounts', { token });
+      const account = accounts.find((item) => (postponedApprovals.get(item.id) || 0) <= Date.now());
+      if (!account) return;
+      const approve = h('button', { class: 'btn', type: 'button' }, 'Konto bestätigen');
+      const later = h('button', { class: 'btn small light', type: 'button' }, 'Später');
+      approve.addEventListener('click', async () => {
+        approve.disabled = true;
+        try {
+          await api(`/api/admin/accounts/${account.id}/verify`, { method: 'POST', token, body: {} });
+          dialog.close();
+          toast(`Konto „${account.username}“ bestätigt.`);
+          if (!$('#tab-accounts').hidden) loadAccounts();
+          pollPendingApprovals();
+        } catch (error) { toast(error.message); approve.disabled = false; }
+      });
+      later.addEventListener('click', () => {
+        postponedApprovals.set(account.id, Date.now() + 60000);
+        dialog.close();
+      });
+      dialog.replaceChildren(
+        h('h2', { id: 'approvalTitle' }, 'Konto wartet auf Freigabe'),
+        h('p', {}, h('b', {}, account.username), account.email ? ` · ${account.email}` : ''),
+        h('p', { class: 'small muted' }, 'Die Registrierung wurde ohne E-Mail-Bestätigung eingereicht. Bestätige das Konto, damit die Person sich anmelden kann.'),
+        h('div', { class: 'row' }, approve, later),
+      );
+      dialog.showModal();
+    } catch (error) {
+      if (error.status === 401) { localStorage.removeItem(KEY); token = null; showLogin(); }
+    } finally { checkingApprovals = false; }
   }
 
   /* --- Meldungen (Admins) --- */
@@ -857,9 +1013,17 @@
     for (const b of document.querySelectorAll('#dash .tabs [data-super]')) b.hidden = !isSuper();
     document.querySelector('#dash .tabs').hidden = !isSuper();
     $('#login').hidden = true; $('#dash').hidden = false; $('#logout').hidden = false;
+    pollPendingApprovals();
     let newForm = settingsForm(CAT.defaults);
-    $('#newForm').replaceChildren(templateBar(() => newForm, async (settings) => { newForm = settingsForm(settings); $('#newForm').replaceChildren(templateBarEl, newForm.el); }), newForm.el);
-    const templateBarEl = $('#newForm').firstChild;
+    let templateBarEl;
+    const applyNewSettings = async (settings) => {
+      newForm = settingsForm(settings);
+      $('#newForm').replaceChildren(templateBarEl, newForm.el);
+    };
+    templateBarEl = isSuper()
+      ? adminPresetBar(() => newForm, applyNewSettings)
+      : templateBar(() => newForm, applyNewSettings);
+    $('#newForm').replaceChildren(templateBarEl, newForm.el);
     $('#createBtn').onclick = async () => {
       $('#newErr').textContent = '';
       try {
@@ -871,6 +1035,7 @@
   }
   if (token) start(); else showLogin();
   setInterval(() => {
+    pollPendingApprovals();
     if (!document.hidden && $('#tab-games') && !$('#tab-games').hidden && !document.querySelector('#games input:focus, #games select:focus, #games details[open]') && !openEdit.size && !openPhotos.size && !openPlayers.size && !openTeam.size) load();
-  }, 10000);
+  }, 5000);
 })();

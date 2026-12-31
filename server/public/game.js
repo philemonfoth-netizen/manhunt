@@ -9,12 +9,37 @@
   const IDKEY = 'manhunt:' + CODE;
   const DARK_MODE_KEY = 'manhunt:dark-mode';
   function setDarkMode(enabled) {
-    document.documentElement.classList.toggle('theme-dark', enabled);
-    localStorage.setItem(DARK_MODE_KEY, enabled ? '1' : '0');
-    const themeColor = document.querySelector('meta[name="theme-color"]');
-    if (themeColor) themeColor.content = enabled ? '#0a110d' : '#14201a';
+    MH.setThemeDark(enabled);
   }
-  setDarkMode(localStorage.getItem(DARK_MODE_KEY) === '1');
+  function updateMapPingStatus() {
+    const status = $('#mapPingStatus');
+    if (!status || !S) return;
+    const g = S.game, role = me().role;
+    status.hidden = g.status !== 'running' || isHeadquartersHunter()
+      || (isPlayer() && (!shouldShare() || !tracking));
+    if (status.hidden) return;
+    let text;
+    if (role === 'admin' || role === 'spectator') {
+      const nextPingAt = Math.min(...S.players.map((player) => player.loc?.ts)
+        .filter(Number.isFinite)
+        .map((timestamp) => timestamp + S.settings.locationIntervalSec * 1000));
+      const fallback = (S.now || nowMs()) + S.settings.locationIntervalSec * 1000;
+      text = formatPingCountdown(Math.max(0, Math.ceil(((Number.isFinite(nextPingAt) ? nextPingAt : fallback) - nowMs()) / 1000)));
+    }
+    else if (sending) text = 'Standort-Ping wird gesendet …';
+    else {
+      const remaining = Math.max(0, Math.ceil((nextSendAt - nowMs()) / 1000));
+      text = formatPingCountdown(remaining);
+    }
+    status.textContent = text;
+    status.classList.toggle('is-due', text === 'Ping: jetzt');
+  }
+  function formatPingCountdown(remaining) {
+    const minutes = Math.floor(remaining / 60);
+    const seconds = String(remaining % 60).padStart(2, '0');
+    return remaining > 0 ? `Ping: ${minutes}:${seconds}min` : 'Ping: jetzt';
+  }
+  setDarkMode(localStorage.getItem(DARK_MODE_KEY) !== '0');
   const adminToken = localStorage.getItem('manhunt:admin');
   const adminMode = new URLSearchParams(location.search).get('admin') === '1' && !!adminToken;
   let ident = null;
@@ -113,6 +138,7 @@
         if (e2.status === 401) { account.set(null); showJoin(); return; }
         err.textContent = e2.message; go.disabled = false;
       }
+      updateMobileGameNav();
     });
     box.append(
       h('h1', {}, info.name),
@@ -257,7 +283,7 @@
   let uploading = false, localLastPhoto = 0;
   let audioCtx = null, lastAlarmAt = 0, wasOverdue = false, releaseHandled = false;
   let seenPhotos = null, seenMsg = null, prevStatus = null, prevCaught = null, photoSig = '', bannerSig = '';
-  let refreshing = false, again = false, tab = 'lage', seenInbox = null;
+  let refreshing = false, again = false, tab = 'lage', mobileMapVisible = true, seenInbox = null;
   const seenChat = new Set();
   const unreadSeenChat = new Set(), unreadSeenPrivate = new Set();
   const deliveredReceiptIds = new Set(), readReceiptIds = new Set();
@@ -308,6 +334,7 @@
     badge.hidden = count === 0;
     badge.textContent = String(count > 99 ? '99+' : count);
     $('#tabbtn-chat')?.setAttribute('aria-label', count ? `Chat, ${count} ungelesene Nachrichten` : 'Chat');
+    updateMobileGameNav();
   }
   function classifyUnreadChat(message) {
     if (me().role === 'admin') {
@@ -370,7 +397,7 @@
     const deliveredPrivate = privateMessages
       .filter((message) => !deliveredReceiptIds.has(`private:${message.id}`))
       .map((message) => message.id);
-    const readChat = tab === 'chat' && !isAdmin && activeChatView !== 'call'
+    const readChat = tab === 'chat' && !isAdmin
       ? visibleChat.filter((message) => {
         if (message.pid === me().id || readReceiptIds.has(message.id)) return false;
         if (activeChatView === 'all') return message.channel === 'all';
@@ -482,6 +509,49 @@
     const inputWrap = h('div', { class: 'chat-input-wrap' }, input);
     return h('div', { class: 'chatbar chat-composer' }, voiceButton, inputWrap, sendButton);
   }
+  function createVoiceButton(upload) {
+    const button = h('button', {
+      class: 'chat-mic', type: 'button', title: 'Gedrückt halten zum Sprechen', 'aria-label': 'Gedrückt halten zum Sprechen',
+    }, chatIcon('mic'));
+    const start = async (event) => {
+      event.preventDefault();
+      if (recorder) return;
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg']
+          .find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || '';
+        recorder = new MediaRecorder(stream, mimeType ? { mimeType, audioBitsPerSecond: 32000 } : undefined);
+        recChunks = [];
+        recStart = Date.now();
+        recorder.ondataavailable = (dataEvent) => recChunks.push(dataEvent.data);
+        recorder.onstop = async () => {
+          const activeRecorder = recorder;
+          stream.getTracks().forEach((track) => track.stop());
+          const blob = new Blob(recChunks, { type: (activeRecorder?.mimeType || 'audio/webm').split(';')[0] });
+          const duration = Math.round((Date.now() - recStart) / 1000);
+          recorder = null;
+          button.replaceChildren(chatIcon('mic'));
+          if (duration < 1) { toast('Zu kurz – gedrückt halten'); return; }
+          try { await upload(blob, duration); refresh(); }
+          catch (error) { toast(`Sprachnachricht konnte nicht gesendet werden: ${error.message}`); }
+        };
+        recorder.start();
+        button.textContent = '⏺️';
+        setTimeout(() => { if (recorder?.state === 'recording') recorder.stop(); }, 30000);
+      } catch (error) {
+        stream?.getTracks().forEach((track) => track.stop());
+        recorder = null;
+        toast(`Mikrofon nicht verfügbar: ${error.message}`);
+      }
+    };
+    const stop = () => { if (recorder?.state === 'recording') recorder.stop(); };
+    button.addEventListener('pointerdown', start);
+    button.addEventListener('pointerup', stop);
+    button.addEventListener('pointerleave', stop);
+    button.addEventListener('pointercancel', stop);
+    return button;
+  }
 
   const me = () => S.self;
   const isPlayer = () => S && (S.self.role === 'runner' || S.self.role === 'hunter');
@@ -554,7 +624,7 @@
     if (!('geolocation' in navigator)) { geoErr = 'Dein Browser unterstützt keinen Standort.'; renderLage(); return; }
     if (watchId == null) watchId = navigator.geolocation.watchPosition(onFix, onGeoErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
     tracking = true; nextSendAt = 0;
-    requestWake(); renderLage();
+    requestWake(); renderLage(); updateMapPingStatus();
   }
   function stopTracking() {
     if (watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
@@ -565,6 +635,7 @@
     layers.self?.remove(); layers.self = null;
     layers.selfAcc?.remove(); layers.selfAcc = null;
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    updateMapPingStatus();
   }
   function freshFix() {
     const maxAge = S && S.self.live ? 4000 : 20000;
@@ -605,7 +676,7 @@
   /* Karte                                                            */
   /* ---------------------------------------------------------------- */
   function initMap() {
-    map = L.map('map', { zoomControl: true }).setView([51.16, 10.45], 6);
+    map = L.map('map', { zoomControl: false }).setView([51.16, 10.45], 6);
     const mapControls = $('.mapbtns');
     L.DomEvent.disableClickPropagation(mapControls);
     L.DomEvent.disableScrollPropagation(mapControls);
@@ -617,14 +688,18 @@
     L.DomEvent.disableClickPropagation(mapStyle.closest('.map-style-tools'));
     L.DomEvent.disableScrollPropagation(mapStyle.closest('.map-style-tools'));
     mapStyle.value = getMapStyle();
+    map.getContainer().classList.toggle('map-theme-dark', mapStyle.value === 'dark');
     mapStyle.addEventListener('change', () => {
       try { setMapStyle(mapStyle.value); }
       catch (error) { toast(`Kartenstil konnte nicht gespeichert werden: ${error.message}`); }
+      map.getContainer().classList.toggle('map-theme-dark', mapStyle.value === 'dark');
       const tiles = mapTileConfig(mapStyle.value);
       const nextTileLayer = L.tileLayer(tiles.url, tiles.options).addTo(map);
       activeTileLayer.remove();
       activeTileLayer = nextTileLayer;
     });
+    $('#zoomInBtn').addEventListener('click', () => map.zoomIn());
+    $('#zoomOutBtn').addEventListener('click', () => map.zoomOut());
     $('#fitBtn').addEventListener('click', fitAll);
     $('#meBtn').addEventListener('click', () => { if (lastFix) map.setView([lastFix.lat, lastFix.lng], Math.max(map.getZoom(), 16)); else toast('Dein Standort ist noch nicht bekannt.'); });
     if (me().role === 'admin') $('#meBtn').hidden = true;
@@ -1562,33 +1637,65 @@
   function renderActions() {
     const el = $('#tab-actions'); if (!el || !S) return;
     if (me().role === 'admin') {
-      const activeRunners = S.players.filter((player) => player.role === 'runner' && !player.caught)
+      const eligiblePlayers = (ability) => S.players.filter((player) => {
+        if (player.role !== 'runner' && player.role !== 'hunter') return false;
+        if (ability?.target === 'caughtRunner') return player.role === 'runner' && player.caught;
+        return !player.caught && (ability?.team === 'any' || ability?.team === player.role);
+      }).sort((a, b) => a.name.localeCompare(b.name));
+      const abilities = Object.values(CAT.abilities || {})
+        .filter((ability) => S.settings.abilitiesEnabled
+          && S.settings.abilities?.[ability.key]?.enabled !== false
+          && (ability.key !== 'photoJoker' || S.settings.photosEnabled)
+          && eligiblePlayers(ability).length)
         .sort((a, b) => a.name.localeCompare(b.name));
-      const giftJoker = async (player) => {
-        if (!confirm(`Einen Fotojoker an ${player.name} verschenken?`)) return;
+      const abilitySelect = h('select', { 'aria-label': 'Fähigkeit zum Verschenken' },
+        abilities.map((ability) => h('option', { value: ability.key }, `${ability.icon} ${ability.name}`)));
+      const playerSelect = h('select', { 'aria-label': 'Spieler auswählen' });
+      const countInput = h('input', {
+        type: 'number', min: '1', max: '20', value: '1', inputmode: 'numeric',
+        'aria-label': 'Anzahl',
+      });
+      const populatePlayers = () => {
+        const ability = CAT.abilities[abilitySelect.value];
+        const players = ability ? eligiblePlayers(ability) : [];
+        playerSelect.replaceChildren(...players.map((player) => h('option', { value: player.id }, player.name)));
+        playerSelect.disabled = players.length === 0;
+      };
+      abilitySelect.addEventListener('change', populatePlayers);
+      populatePlayers();
+      const giftAbility = async () => {
+        const ability = CAT.abilities[abilitySelect.value];
+        const player = S.players.find((item) => item.id === playerSelect.value);
+        const count = Number(countInput.value);
+        if (!ability || !player || !Number.isInteger(count) || count < 1 || count > 20) {
+          toast('Bitte Fähigkeit, Spieler und eine Anzahl von 1 bis 20 auswählen.');
+          return;
+        }
+        if (!confirm(`${ability.icon} ${ability.name} ×${count} an ${player.name} verschenken?`)) return;
         try {
           await api(`/api/admin/games/${CODE}/give`, {
             method: 'POST', token: TOKEN,
-            body: { playerId: player.id, ability: 'photoJoker', count: 1 },
+            body: { playerId: player.id, ability: ability.key, count },
           });
-          toast(`🃏 Fotojoker an ${player.name} verschenkt.`);
+          toast(`${ability.icon} ${ability.name} ×${count} an ${player.name} verschenkt.`);
           refresh();
         } catch (error) { toast(error.message); }
       };
-      const gifts = !S.settings.photosEnabled
-        ? h('p', { class: 'small muted' }, 'Fotojoker sind nicht verfügbar, weil die Fotofunktion ausgeschaltet ist.')
-        : !S.settings.adminGiftsEnabled
-          ? h('p', { class: 'small muted' }, 'Aktiviere in den Spieleinstellungen „Spielleitung darf Fähigkeiten verschenken“, um Fotojoker zu vergeben.')
-          : activeRunners.length
-            ? h('ul', { class: 'plist' }, activeRunners.map((player) => h('li', {},
-              h('span', { class: 'grow' }, player.name),
-              h('button', { class: 'btn small light', type: 'button', onclick: () => giftJoker(player) }, '🃏 Joker verschenken'))))
-            : h('p', { class: 'small muted' }, 'Es gibt aktuell keine aktiven Runner, denen du einen Fotojoker schenken kannst.');
+      const gifts = !S.settings.adminGiftsEnabled
+        ? h('p', { class: 'small muted' }, 'Aktiviere in den Spieleinstellungen „Spielleitung darf Fähigkeiten verschenken“, um Fähigkeiten zu vergeben.')
+        : !S.settings.abilitiesEnabled
+          ? h('p', { class: 'small muted' }, 'Fähigkeiten sind in dieser Runde ausgeschaltet.')
+          : !abilities.length
+            ? h('p', { class: 'small muted' }, 'Es gibt derzeit keine aktivierten Fähigkeiten mit passenden Spielern.')
+            : h('div', { class: 'gift-ability-form' },
+              h('label', {}, 'Fähigkeit', abilitySelect),
+              h('label', {}, 'Spieler', playerSelect),
+              h('label', {}, 'Anzahl', countInput),
+              h('button', { class: 'btn runner', type: 'button', onclick: giftAbility }, '🎁 Fähigkeit verschenken'));
       el.replaceChildren(
-        card('', h('h3', {}, 'Fotojoker verschenken'),
-          h('p', { class: 'small muted' }, 'Ein Fotojoker erledigt die aktuelle Foto-Runde eines Runners.'),
-          gifts),
-        card('', h('p', {}, 'Weitere Fähigkeiten kannst du im Admin-Bereich unter „Spieler“ verschenken.')));
+        card('stack', h('h3', {}, 'Joker & Fähigkeiten verschenken'),
+          h('p', { class: 'small muted' }, 'Wähle eine aktivierte Fähigkeit und einen passenden Spieler aus. Fotojoker erscheinen nur, wenn Fotos eingeschaltet sind.'),
+          gifts));
       return;
     }
     if (me().role === 'spectator') { el.replaceChildren(card('', h('p', {}, 'Als Zuschauer hast du keine Fähigkeiten und Quests. Aktive Effekte siehst du auf der Karte und in den Meldungen.'))); return; }
@@ -1666,6 +1773,7 @@
   }
   function callCard() {
     if (!S.settings.hunterCallEnabled || S.game.status !== 'running' || !['hunter', 'admin'].includes(me().role)) return null;
+    const isAdmin = me().role === 'admin';
     const participants = callParticipants.filter((participant) => participant.role !== 'admin').map((participant) => h('div', {
       class: `call-user${callSpeaking.has(participant.id) && !participant.muted ? ' speaking' : ''}${participant.muted ? ' muted' : ''}`,
       'data-call-id': participant.id,
@@ -1702,9 +1810,11 @@
         && !directCalls.some((call) => call.status === 'ringing' && call.toId === player.id))
         .map((player) => h('button', { class: 'btn small light', onclick: () => startDirectCall(player.id) }, `📞 ${player.name}`))
       : [];
-    return h('section', { id: 'hunter-call', class: 'card hunter-call' },
-      h('h3', {}, callJoined && callMode === 'direct' ? '📞 Einzelanruf' : '📞 Hunter-Gruppenanruf'),
-      h('p', { class: 'small muted' }, 'Hunter können sprechen und sich stummschalten. Die Spielleitung hört nur zu und wird nicht in der Teilnehmerliste angezeigt.'),
+    return h('section', { id: 'hunter-call', class: `card hunter-call ${isAdmin ? 'manager-call-widget' : 'hunter-call-widget'}` },
+      h('h3', {}, 'Call'),
+      h('p', { class: 'small muted' }, isAdmin
+        ? 'Hier kannst du dem Hunter-Call beitreten und live mithören. Dein Mikrofon bleibt stumm.'
+        : 'Hunter können sprechen, sich stummschalten und Einzelanrufe starten.'),
       controls,
       participants.length ? h('div', { class: 'call-users' }, participants) : h('p', { class: 'small muted' }, callJoined ? 'Warte auf weitere Teilnehmer …' : 'Noch niemand im Anruf.'),
       !callJoined && me().role === 'hunter' ? h('div', { class: 'direct-call-tools stack' },
@@ -1715,8 +1825,8 @@
   }
   function updateCallCard() {
     const old = $('#hunter-call');
-    const host = $('#chatCallContent');
-    const next = activeChatView === 'call' ? callCard() : null;
+    const host = $('#tab-call');
+    const next = callCard();
     const signature = next ? `${callJoined}|${callMode}|${activeDirectCallId}|${callMuted}|${callParticipants.map((participant) => `${participant.id}:${participant.name}:${participant.avatar || ''}:${participant.muted ? 1 : 0}`).join('|')}|${directCalls.map((call) => `${call.id}:${call.status}`).join(',')}` : '';
     if (old && !next) { old.remove(); callUiSignature = ''; }
     else if (next && (!old || signature !== callUiSignature)) {
@@ -1750,7 +1860,7 @@
       pollDirectCalls();
       directCallPollTimer = setInterval(pollDirectCalls, 2500);
     }
-    if (activeChatView === 'call' && $('#chatWorkspace')) renderChatSidebar();
+    updateMobileGameNav();
   }
   async function pollDirectCalls() {
     if (directCallPollBusy || callJoined || !S?.settings.hunterCallEnabled || me().role !== 'hunter' || S.game.status !== 'running') return;
@@ -2066,11 +2176,6 @@
     } else {
       entries.push(['private', 'Spielleitung', '🔒']);
     }
-    if (S.settings.hunterCallEnabled && S.game.status === 'running' && ['hunter', 'admin'].includes(me().role)) {
-      const participantCount = callParticipants.filter((participant) => participant.role !== 'admin').length;
-      entries.push(['call', callJoined ? (callMode === 'direct' ? 'Einzelanruf' : 'Hunter-Call') : 'Hunter-Call', '📞',
-        callJoined ? `${participantCount} verbunden` : 'Anruf & Direktanrufe']);
-    }
     const nav = h('nav', { class: 'chat-sidebar-nav', 'aria-label': 'Chats und Anrufe' },
       entries.map(([view, label, icon, detail]) => {
         const selected = view === activeChatView || (view === 'team' && activeChatView === 'team')
@@ -2104,6 +2209,7 @@
         return button;
       }));
     sidebar.replaceChildren(head, nav);
+    updateMobileGameNav();
   }
   function scrollChatToLatest(container) {
     const feed = container.querySelector('.chat-feed');
@@ -2131,15 +2237,22 @@
       } catch (e) { toast(e.message); }
     };
     const items = list.map((msg) => h('li', { class: msg.senderRole === 'admin' || msg.senderId === me().id ? 'mine' : '' },
-      h('div', { class: 'who' }, `${msg.sender} · ${clock(msg.ts)}`), h('div', {}, msg.text),
+      h('div', { class: 'who' }, `${msg.sender} · ${clock(msg.ts)}`),
+      msg.voice ? h('audio', { controls: true, preload: 'none', src: `/api/g/${CODE}/chat/voice/${msg.voice.id}?t=${encodeURIComponent(TOKEN)}` }) : h('div', {}, msg.text),
       msg.receipt ? receiptStatus(msg.receipt, true) : null));
+    const voice = target && S.settings.voiceEnabled
+      ? createVoiceButton(async (blob, duration) => {
+        const query = new URLSearchParams({ dur: String(duration), ...(isAdmin ? { playerId: target } : {}) });
+        await api(`/api/g/${CODE}/private-chat/voice?${query}`, { method: 'POST', token: TOKEN, body: blob, contentType: blob.type });
+      })
+      : null;
     main.replaceChildren(card('chat-conversation',
       h('header', { class: 'chat-conversation-head' },
         h('div', {}, h('strong', {}, isAdmin ? (player ? `Privat · ${player.name}` : 'Privater Chat') : 'Privater Chat mit der Spielleitung'),
           h('small', {}, isAdmin ? `Nur du und ${player?.name || 'dieser Spieler'} können mitlesen.` : 'Nur du und die Spielleitung können mitlesen.')),
         chatThemeToggle()),
       items.length ? h('ul', { class: 'chat chat-feed' }, items) : h('div', { class: 'chat-empty' }, 'Noch keine privaten Nachrichten. Schreib die erste Nachricht.'),
-      chatComposer(input, send)));
+      chatComposer(input, send, voice)));
     scrollChatToLatest(main);
     renderChatSidebar();
     updateCallCard();
@@ -2148,7 +2261,7 @@
   function renderChat(force) {
     if (!$('#tab-chat') || !S) return;
     if (me().role === 'admin' && !activeChatView.startsWith('admin-chat:')
-      && !activeChatView.startsWith('private:') && activeChatView !== 'call') {
+      && !activeChatView.startsWith('private:')) {
       activeChatView = 'admin-chat:all';
       adminChatChannel = 'all';
       chatChannel = 'all';
@@ -2159,16 +2272,6 @@
     renderChatSidebar();
     if (activeChatView.startsWith('private:') || activeChatView === 'private') {
       renderPrivateChat();
-      return;
-    }
-    if (activeChatView === 'call') {
-      main.replaceChildren(h('div', { class: 'chat-call-page' },
-        h('header', { class: 'chat-conversation-head' },
-          h('div', {}, h('strong', {}, callMode === 'direct' && callJoined ? 'Hunter-Einzelanruf' : 'Hunter-Call'),
-            h('small', {}, 'Gruppenanruf und separate Direktanrufe der Hunter')),
-          chatThemeToggle()),
-        h('div', { id: 'chatCallContent', class: 'chat-call-content' })));
-      updateCallCard();
       return;
     }
     const allOn = S.settings.allChatEnabled && S.settings.chatEnabled;
@@ -2198,34 +2301,13 @@
     const canWrite = me().role === 'admin'
       ? adminView !== 'spectator'
       : S.settings.chatEnabled && !(chatChannel === 'all' && me().role === 'spectator');
-    const rec = h('button', { class: 'chat-mic', type: 'button', title: 'Gedrückt halten zum Sprechen', 'aria-label': 'Gedrückt halten zum Sprechen' }, chatIcon('mic'));
-    const startRec = async (e) => {
-      e.preventDefault();
-      if (recorder) return;
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg'].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-        recorder = new MediaRecorder(stream, type ? { mimeType: type, audioBitsPerSecond: 32000 } : undefined);
-        recChunks = []; recStart = Date.now();
-        recorder.ondataavailable = (ev) => recChunks.push(ev.data);
-        recorder.onstop = async () => {
-          stream.getTracks().forEach((t) => t.stop());
-          const blob = new Blob(recChunks, { type: (recorder.mimeType || 'audio/webm').split(';')[0] });
-          const dur = Math.round((Date.now() - recStart) / 1000);
-          recorder = null; rec.replaceChildren(chatIcon('mic'));
-          if (dur < 1) { toast('Zu kurz – gedrückt halten'); return; }
-          try { await api(`/api/g/${CODE}/chat/voice?dur=${dur}&channel=${chatChannel}`, { method: 'POST', token: TOKEN, body: blob, contentType: blob.type }); refresh(); }
-          catch (x) { toast(x.message); }
-        };
-        recorder.start();
-        rec.textContent = '⏺️';
-        setTimeout(() => { if (recorder && recorder.state === 'recording') recorder.stop(); }, 30000);
-      } catch { toast('Kein Mikrofon-Zugriff'); }
-    };
-    const stopRec = () => { if (recorder && recorder.state === 'recording') recorder.stop(); };
-    rec.addEventListener('pointerdown', startRec);
-    rec.addEventListener('pointerup', stopRec);
-    rec.addEventListener('pointerleave', stopRec);
+    const voiceChannel = me().role === 'admin' ? adminChatChannel : chatChannel;
+    const rec = createVoiceButton(async (blob, duration) => {
+      const channel = voiceChannel;
+      await api(`/api/g/${CODE}/chat/voice?dur=${duration}&channel=${encodeURIComponent(channel)}`, {
+        method: 'POST', token: TOKEN, body: blob, contentType: blob.type,
+      });
+    });
     main.replaceChildren(card('chat-conversation',
       h('header', { class: 'chat-conversation-head' },
         h('div', {}, h('strong', {}, me().role === 'admin'
@@ -2239,7 +2321,7 @@
         ? 'Noch keine Nachrichten in diesem Chat.'
         : chatChannel === 'all' ? 'Noch keine Nachrichten. Starte die Unterhaltung.' : 'Noch keine Nachrichten. Schreib deinem Team.'),
       chatChannel === 'all' && me().role === 'spectator' ? h('p', { class: 'small muted' }, 'Als Zuschauer liest du hier nur mit.') : null,
-      canWrite ? chatComposer(input, send, me().role !== 'admin' && S.settings.voiceEnabled ? rec : null) : null));
+      canWrite ? chatComposer(input, send, S.settings.voiceEnabled ? rec : null) : null));
     scrollChatToLatest(main);
     updateCallCard();
     reportChatReceipts();
@@ -2504,7 +2586,7 @@
   }
   function tick() {
     if (!S) return;
-    updateClocks(); updateGps(); updateDistance(); updateChatBubbles(); checkPhotoAlarm(); updateBanner(); renderFreeze();
+    updateClocks(); updateGps(); updateDistance(); updateChatBubbles(); updateMapPingStatus(); checkPhotoAlarm(); updateBanner(); renderFreeze();
     if (!releaseHandled && S.game.status === 'running' && S.game.releaseAt && nowMs() >= S.game.releaseAt) { releaseHandled = true; refresh(); }
     maybeSend();
   }
@@ -2538,7 +2620,7 @@
   function onState(prev) {
     const g = S.game, r = me().role;
     if (isHeadquartersHunter() && tracking) stopTracking();
-    $('#gameName').textContent = g.name;
+    $('#gameName').textContent = g.name.trim().toLocaleLowerCase('de') === 'manhunt' ? '' : g.name;
     const chip = $('#roleChip'); chip.hidden = false; chip.textContent = roleName(r);
     const pill = $('#statusPill'); pill.hidden = false; pill.textContent = { lobby: 'Lobby', running: 'Läuft', ended: 'Beendet' }[g.status];
 
@@ -2564,6 +2646,7 @@
     if (!map) { initMap(); if (r !== 'admin' && !tracking) autoStart(); }
     processChatUnread(prev);
     updateMap(); renderLage(); renderPlayers(); renderPhotos(); renderActions(); renderChat(); renderFreeze(); updateBanner();
+    updateMapPingStatus();
     const newChat = (S.chat || []).filter((c) => c.pid !== me().id && !seenChat.has(c.id));
     if (seenChat.size || !prev) for (const c of newChat) if (prev && tab !== 'chat') {
       toast(`💬 ${c.name}: ${c.voice ? '🎙️ Sprachnachricht' : c.text}`, 5000);
@@ -2584,9 +2667,16 @@
 
   function startApp() {
     $('#app').hidden = false;
+    $('#mobileGameNav').hidden = false;
     $('#gameName').textContent = ident ? '' : 'Spielleitung';
     document.addEventListener('pointerdown', unlockAudio, { once: true });
     for (const b of document.querySelectorAll('.dock > .tabs button')) b.addEventListener('click', () => selectTab(b.dataset.tab));
+    for (const b of document.querySelectorAll('#mobileGameNav [data-mobile-tab]')) {
+      b.addEventListener('click', () => selectTab(b.dataset.mobileTab));
+    }
+    $('[data-mobile-call]').addEventListener('click', () => {
+      selectTab('call');
+    });
     $('#photoInput').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; onPhotoChosen(f); });
     $('#desktopPhotoInput').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; onPhotoChosen(f); });
     $('#lbClose').addEventListener('click', () => $('#lightbox').close());
@@ -2601,8 +2691,61 @@
     } catch { /* Polling reicht als Ersatz */ }
     setInterval(refresh, 20000);
     setInterval(tick, 1000);
+    updateMobileGameNav();
+  }
+  function updateMobileGameNav() {
+    const nav = $('#mobileGameNav');
+    if (!nav || !S) return;
+    const photos = nav.querySelector('[data-mobile-tab="photos"]');
+    const photosDisabled = !S.settings.photosEnabled;
+    if (photos) photos.hidden = photosDisabled;
+    const desktopPhotos = $('#tabbtn-photos');
+    if (desktopPhotos) desktopPhotos.hidden = photosDisabled;
+    const call = nav.querySelector('[data-mobile-call]');
+    const canCall = S.settings.hunterCallEnabled && S.game.status === 'running'
+      && ['hunter', 'admin'].includes(me().role);
+    const desktopCall = $('#tabbtn-call');
+    if (desktopCall) {
+      desktopCall.hidden = !canCall;
+      desktopCall.textContent = 'Call';
+      desktopCall.setAttribute('aria-label', me().role === 'admin' ? 'Spielleitung Call' : 'Hunter Call');
+    }
+    if (call) {
+      call.hidden = !canCall;
+      call.setAttribute('aria-label', me().role === 'admin' ? 'Spielleitung-Call' : 'Hunter-Call');
+      call.classList.toggle('is-ringing', directCalls.some((item) => item.incoming && item.status === 'ringing'));
+    }
+    const chatBadge = nav.querySelector('[data-mobile-chat-badge]');
+    const unreadCount = Object.values(chatUnread).reduce((sum, count) => sum + count, 0);
+    if (chatBadge) {
+      chatBadge.hidden = unreadCount === 0;
+      chatBadge.textContent = String(unreadCount > 99 ? '99+' : unreadCount);
+    }
+    const callBadge = nav.querySelector('[data-mobile-call-badge]');
+    if (callBadge) {
+      const ringing = directCalls.some((item) => item.incoming && item.status === 'ringing');
+      callBadge.hidden = !ringing;
+      callBadge.textContent = ringing ? '!' : '';
+    }
+    const active = mobileMapVisible ? 'map' : tab;
+    for (const button of nav.querySelectorAll('button')) {
+      const selected = button.dataset.mobileTab === active || (button.hasAttribute('data-mobile-call') && active === 'call');
+      if (selected) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+    $('#app').dataset.activeTab = mobileMapVisible ? 'map' : tab;
+    $('#app').dataset.chatView = activeChatView;
+    if (photos && !S.settings.photosEnabled && tab === 'photos') selectTab('lage');
+    if (!canCall && tab === 'call') selectTab('lage');
   }
   function selectTab(name) {
+    if (name === 'map') {
+      mobileMapVisible = true;
+      updateMobileGameNav();
+      requestAnimationFrame(() => map?.invalidateSize());
+      return;
+    }
+    mobileMapVisible = false;
     if (name === 'photos' && S && !S.settings.photosEnabled) name = 'lage';
     tab = name;
     for (const b of document.querySelectorAll('.dock > .tabs button')) {
@@ -2610,8 +2753,11 @@
       b.setAttribute('aria-selected', String(on));
       $(`#tab-${b.dataset.tab}`).hidden = !on;
     }
+    updateMobileGameNav();
+    if (name === 'lage') requestAnimationFrame(() => map?.invalidateSize());
     if (name === 'photos') { photoSig = ''; if (S) renderPhotos(); }
     if (name === 'chat' && S) { clearChatUnread(activeChatView); renderChat(true); }
+    if (name === 'call') updateCallCard();
   }
 
   if (TOKEN) startApp();

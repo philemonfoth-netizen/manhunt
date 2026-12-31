@@ -2,6 +2,20 @@
 /* Gemeinsame Helfer für alle Seiten */
 window.MH = (() => {
   const $ = (sel, root = document) => root.querySelector(sel);
+  const DARK_MODE_KEY = 'manhunt:dark-mode';
+  function setThemeDark(enabled) {
+    document.documentElement.classList.toggle('theme-dark', enabled);
+    localStorage.setItem(DARK_MODE_KEY, enabled ? '1' : '0');
+    const meta = $('meta[name="theme-color"]');
+    if (meta) meta.content = enabled ? '#080f13' : '#14201a';
+    for (const button of document.querySelectorAll('#themeToggle, .global-theme-toggle, .chat-theme-toggle')) {
+      button.textContent = enabled ? '☀️' : '🌙';
+      button.title = enabled ? 'Helles Design einschalten' : 'Darkmode einschalten';
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', String(enabled));
+    }
+  }
+  setThemeDark(localStorage.getItem(DARK_MODE_KEY) !== '0');
 
   function h(tag, attrs, ...kids) {
     const e = document.createElement(tag);
@@ -20,6 +34,23 @@ window.MH = (() => {
     return e;
   }
 
+  function installThemeToggle() {
+    if ($('#themeToggle')) return;
+    const button = h('button', {
+      class: 'btn small light global-theme-toggle',
+      type: 'button',
+      onclick: () => setThemeDark(!document.documentElement.classList.contains('theme-dark')),
+    });
+    const header = $('.bar');
+    if (header) header.append(button);
+    else {
+      button.classList.add('global-theme-toggle-floating');
+      document.body.append(button);
+    }
+    setThemeDark(document.documentElement.classList.contains('theme-dark'));
+  }
+  installThemeToggle();
+
   /* Account (Anmeldung bleibt auf diesem Gerät gespeichert) */
   const ACC = 'manhunt:account';
   const account = {
@@ -29,6 +60,11 @@ window.MH = (() => {
   };
   const MAP_STYLE_KEY = 'manhunt:map-style';
   const MAP_STYLES = {
+    dark: {
+      label: 'Taktisch dunkel',
+      url: 'https://tile.openstreetmap.de/{z}/{x}/{y}.png',
+      options: { maxZoom: 19, attribution: '&copy; OpenStreetMap-Mitwirkende' },
+    },
     standard: {
       label: 'Standard',
       url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
@@ -47,7 +83,7 @@ window.MH = (() => {
   };
   function getMapStyle() {
     const stored = localStorage.getItem(MAP_STYLE_KEY);
-    return Object.prototype.hasOwnProperty.call(MAP_STYLES, stored) ? stored : 'standard';
+    return Object.prototype.hasOwnProperty.call(MAP_STYLES, stored) ? stored : 'dark';
   }
   function setMapStyle(style) {
     if (!Object.prototype.hasOwnProperty.call(MAP_STYLES, style)) throw new Error('Unbekannter Kartenstil');
@@ -146,5 +182,5 @@ window.MH = (() => {
       msg);
   }
 
-  return { $, h, api, dur, ago, clock, toast, account, enablePush, pushCard, isIos, standalone, askReport, getMapStyle, setMapStyle, mapTileConfig };
+  return { $, h, api, dur, ago, clock, toast, account, enablePush, pushCard, isIos, standalone, askReport, getMapStyle, setMapStyle, mapTileConfig, setThemeDark };
 })();
